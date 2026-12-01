@@ -4,7 +4,9 @@ import hmac
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from src.hospital.combining import build_combination_strings, COMBINATIONS
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from historical_combinations import build_combination_strings, COMBINATIONS
 from src.broker.scoring import WeightedScorer
 
 FIELDS = dict(first_name="alice", last_name="smith", date_of_birth="1990-02-03",
@@ -22,9 +24,9 @@ def version(positions, scheme="v4"):
         tokens=[hashlib.sha256(str(i).encode()).hexdigest() if i in positions else "" for i in range(1,15)])
 
 def test_document_combinations_and_missing_fields():
-    assert list(build_combination_strings(FIELDS).values()) == EXPECTED
-    assert len(COMBINATIONS) == 14
-    assert list(build_combination_strings({**FIELDS, "middle_name":"", "sex":"U"}).values()) == EXPECTED
+    assert list(build_combination_strings(FIELDS).values())[:14] == EXPECTED
+    assert len(COMBINATIONS) == 20
+    assert list(build_combination_strings({**FIELDS, "middle_name":"", "sex":"U"}).values())[:14] == EXPECTED
     for field in FIELDS:
         actual = build_combination_strings({**FIELDS, field:""})
         for name, fields in COMBINATIONS:
@@ -70,5 +72,5 @@ def test_pipeline_accepts_csv_without_middle_name_or_sex(tmp_path):
     report=process_file(source,tmp_path/"runtime",key=b"x"*32)
     with Path(report["token_file"]).open(newline="") as out:
         record=next(csv.DictReader(out))
-    assert record["token_version"]=="v4" and record["local_patient_id"]=="000123"
-    assert len(record)==19 and all(record[f"token{i}"] for i in range(1,15))
+    assert record["token_version"]=="v7" and record["local_patient_id"]=="000123"
+    assert len(record)==16 and all(record[f"token{i}"] for i in range(1,12))

@@ -1,8 +1,7 @@
-"""Compare frozen v3 and v4 in two EMPTY pprl_eval* databases; no production data is changed.
+"""Compare historical v3 to v6 and current v7 in separate EMPTY pprl_eval* databases.
 
-Requires --v3-url, --v4-url and --output. Writes JSON and a sibling <stem>_pairs.csv. The baseline stages frozen v3 payloads
-at the durable queue boundary; v4 exercises current CSV validation/API and the
-same matching worker. HTTPS transport is verified separately by live TLS tests.
+Historical layouts are frozen and staged as already accepted payloads. V7 uses
+the current strict CSV API and the same matching worker.
 """
 import argparse
 import csv
@@ -30,6 +29,7 @@ from src.broker.config import Settings, credential_hash
 from src.broker.models import Submission
 from src.broker.worker import process_next
 from src.hospital import pipeline, combining, token_generator
+import historical_combinations
 from evaluate_demo import verified_truth
 from legacy_v3 import COMBINATIONS as OLD_COMBINATIONS
 from pair_results import pair_rows, write_pair_results
@@ -40,9 +40,14 @@ KEY=b"evaluation-only-key-not-for-real-data" * 2
 def encode_rows(cleaned, scheme):
     result=[]
     for source in cleaned:
-        if scheme=="v4":
-            combinations=combining.build_combination_strings(source)
-        else:
+        if scheme in {"v4", "v5", "v6", "v7"}:
+            definitions = combining if scheme == "v7" else historical_combinations
+            combinations=definitions.build_combination_strings(source)
+            if scheme=="v4":
+                combinations=dict(list(combinations.items())[:14])
+            elif scheme=="v5":
+                combinations=dict(list(combinations.items())[:18])
+        elif scheme=="v3":
             values={k:(v or "").strip() for k,v in source.items()}
             values.update(first_initial=values.get("first_name","")[:1],
                           last_initial=values.get("last_name","")[:1],
@@ -52,6 +57,8 @@ def encode_rows(cleaned, scheme):
             if values.get("sex")=="U": values["sex"]=""
             combinations={name:"|".join(values.get(k,"") for k in fields) if all(values.get(k,"") for k in fields) else ""
                           for name,fields in OLD_COMBINATIONS}
+        else:
+            raise ValueError("Unsupported evaluation scheme")
         tokens={f"token{i}":hmac.new(KEY,"\x1f".join((scheme,name,value)).encode(),hashlib.sha256).hexdigest() if value else ""
                 for i,(name,value) in enumerate(combinations.items(),1)}
         result.append(dict(site_id=source["hospital_id"],local_patient_id=source["local_patient_id"],
@@ -110,7 +117,7 @@ def evaluate(url,scheme,cohorts,pair_output=None):
                 rows=encode_rows(cleaned,scheme)
                 # Isolate cohorts so repeated synthetic identifiers cannot cross-link across seeds.
                 for row in rows: row["key_id"]="evaluation-"+name
-                if scheme=="v3":
+                if scheme in {"v3", "v4", "v5", "v6"}:
                     with client.app.state.sessions.begin() as db:
                         sub=Submission(site_id=site,idempotency_key=name,digest=hashlib.sha256(json.dumps(rows).encode()).hexdigest(),
                                        payload=rows,row_count=len(rows));db.add(sub);db.flush();sid=str(sub.id)
@@ -142,29 +149,39 @@ def evaluate(url,scheme,cohorts,pair_output=None):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--v3-url",required=True);parser.add_argument("--v4-url",required=True);parser.add_argument("--output",type=Path,required=True)
+    parser.add_argument("--v5-url",help="Optional separate empty pprl_eval database for v5")
+    parser.add_argument("--v6-url",help="Optional separate empty database for the historical 20-token scheme")
+    parser.add_argument("--v7-url",help="Optional separate empty database for current 11-token scoring")
     args=parser.parse_args()
-    if args.v3_url==args.v4_url:raise ValueError("Use separate databases for each scheme")
+    schemes=[("v3",args.v3_url),("v4",args.v4_url)]
+    if args.v5_url: schemes.append(("v5",args.v5_url))
+    if args.v6_url: schemes.append(("v6",args.v6_url))
+    if args.v7_url: schemes.append(("v7",args.v7_url))
+    if len({url for _,url in schemes}) != len(schemes):
+        raise ValueError("Use separate databases for each scheme")
     files,truth=verified_truth(ROOT/"backend/dataset")
     cohorts={}
     with tempfile.TemporaryDirectory() as tmp:
         data={}
         for path in files:
-            report=pipeline.process_file(path,Path(tmp),overwrite=True,key=KEY)
+            report=pipeline.prepare_file(path,Path(tmp),overwrite=True)
             clean=Path(tmp)/"linkage_patients"/f"{path.stem}_linkage_patients.csv"
             with clean.open(newline="",encoding="utf-8-sig") as source:data[str(report["hospital_id"])]=list(csv.DictReader(source))
+        # This comparison deliberately leaves unresolved ties blank; no operator
+        # choices are simulated. All schemes use the same consolidated rows.
         cohorts["verified_repository_dataset"]=(data,truth)
     for seed in (1729,2718,31415):cohorts[f"held_out_seed_{seed}_shared_family_ids"]=synthetic(seed)
     pair_path=args.output.with_name(args.output.stem+"_pairs.csv")
     # Buffer on disk until both evaluations succeed, rather than publishing partial results.
     with tempfile.TemporaryFile(mode="w+",newline="",encoding="utf-8") as pairs:
         write_pair_results(pairs,())
-        results={scheme:evaluate(url,scheme,cohorts,pairs) for scheme,url in (("v3",args.v3_url),("v4",args.v4_url))}
+        results={scheme:evaluate(url,scheme,cohorts,pairs) for scheme,url in schemes}
         args.output.parent.mkdir(parents=True,exist_ok=True)
         pairs.seek(0)
         with pair_path.open("w",newline="",encoding="utf-8") as destination:
             shutil.copyfileobj(pairs,destination)
     report=dict(pair_results_csv=str(pair_path),thresholds={"match":12,"review":6},results=results,
-                note="Provisional fixed weights; no tuning on these seeds. Shared family IDs, DOB and phone are deliberate stress cases. No clinical accuracy claim.",
+                note="Unresolved consolidation ties left blank in the same inputs for every scheme. Provisional fixed weights; no tuning on these seeds. Shared family IDs, DOB and phone are deliberate stress cases. No clinical accuracy claim.",
                 dataset_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [*files,ROOT/"backend/dataset/ground_truth.csv"]})
     args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_text(json.dumps(report,indent=2),encoding="utf-8")
     print(json.dumps(report,indent=2))

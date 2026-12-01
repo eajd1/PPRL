@@ -2,9 +2,13 @@
 from sqlalchemy import and_, or_, select, update
 from .models import (Assessment, AuditEvent, GlobalPatient, HospitalRecord, Membership,
                      RecordToken, RecordVersion, ReviewCase)
-from .scoring import SCORING_VERSION, WeightedScorer
-from .validation import TOKEN_COLUMNS
-
+from .scoring import (
+    WeightedScorer,
+    scheme_definition,
+    TOKEN_VERSION,
+    THRESHOLD_MATCH,
+    THRESHOLD_REVIEW,
+)
 
 def candidate_patients(db, record, version):
     conditions = [and_(RecordToken.position == i, RecordToken.value == value)
@@ -36,15 +40,35 @@ def assess(db, record, version, patient_ids, scorer):
             same_site |= peer.site_id == record.site_id
             peer_version = db.get(RecordVersion, peer.matching_version_id) if peer.matching_version_id else None
             result = scorer.score(version, peer_version) if peer_version else {
-                "score": 0, "matched_tokens": [], "group_scores": [0] * (5 if version.token_version == "v4" else 6),
+                "score": 0, "matched_tokens": [], "group_scores": [0] * len(scheme_definition(version.token_version)[1]),
                 "compatible": False, "classification": "below_threshold"}
             db.add(Assessment(version_id=version.id, candidate_patient_id=patient_id,
                               candidate_record_id=peer.id, score=result["score"], evidence=result,
-                              scoring_version=result.get("scoring_version", SCORING_VERSION)))
+                              scoring_version=result.get("scoring_version", scheme_definition(version.token_version)[2])))
             evidence.append(result)
-        groups[patient_id] = {"evidence": evidence, "same_site": same_site,
-                              "relevant": any(e["score"] >= 6 for e in evidence),
-                              "qualifies": bool(evidence) and all(e["classification"] == "match" for e in evidence)}
+        if version.token_version == TOKEN_VERSION:
+            qualifies = (
+                bool(evidence)
+                and all(e["compatible"] for e in evidence)
+                and any(e["score"] >= THRESHOLD_MATCH for e in evidence)
+                and all(e["score"] >= THRESHOLD_REVIEW for e in evidence)
+            )
+        else:
+            # Keep the previous rules for historical token versions
+            qualifies = bool(evidence) and all(
+                e["classification"] == "match"
+                for e in evidence
+            )
+
+        groups[patient_id] = {
+            "evidence": evidence,
+            "same_site": same_site,
+            "relevant": any(
+                e["score"] >= 6 or e["classification"] == "match"
+                for e in evidence
+            ),
+            "qualifies": qualifies,
+        }
     return groups
 
 
@@ -53,9 +77,11 @@ def process_record(db, submission, row, scorer):
                                                    HospitalRecord.local_patient_id == row["local_patient_id"]))
     received = submission.received_at
     # Old durable v3 queue entries retain their original positions and scorer.
-    count = 14 if row["token_version"] == "v4" else 25
-    tokens = [row[f"token{i}"] if row["token_version"] == "v4" or i <= 20
-              else row.get(f"token{i}", "") for i in range(1, count + 1)]
+    count, _, scoring_version = scheme_definition(row["token_version"])
+    if not count:
+        raise ValueError("Unsupported queued token version")
+    tokens = [row.get(f"token{i}", "") if row["token_version"] == "v3" and i > 20
+              else row[f"token{i}"] for i in range(1, count + 1)]
     if record is None:
         record = HospitalRecord(site_id=submission.site_id, local_patient_id=row["local_patient_id"],
                                 first_received_at=received, latest_received_at=received, content_changed_at=received)
@@ -123,7 +149,10 @@ def process_record(db, submission, row, scorer):
     db.add(AuditEvent(submission_id=submission.id, record_id=record.id,
                       event="review_required" if reason else "record_linked" if not membership else "record_updated",
                       details={"global_patient_id": str(patient_id) if patient_id else None,
-                               "reason": reason, "scoring_version": SCORING_VERSION if version.token_version == "v4" else "grouped-24-v2"}))
+                               "reason": reason, "scoring_version": scoring_version,
+                               **({"fallback_rules_applied": sorted({rule for e in groups.get(patient_id, {}).get("evidence", [])
+                                   if reason is None and e.get("decision_basis") == "fallback_rule"
+                                   for rule in e.get("fallback_rules", [])})} if row["token_version"] == "v6" else {})}))
     db.flush()
     return {"local_patient_id": record.local_patient_id,
             "global_patient_id": str(patient_id) if patient_id else None,

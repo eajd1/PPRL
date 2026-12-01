@@ -16,6 +16,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
+from src.broker.scoring import THRESHOLD_MATCH, THRESHOLD_REVIEW
 from sqlalchemy import create_engine, select, tuple_
 from sqlalchemy.engine import make_url
 from src.broker.models import HospitalRecord, Membership
@@ -146,7 +147,7 @@ def main():
         fp += not actual and predicted
         fn += actual and not predicted
         tn += not actual and not predicted
-    report = {"scoring_version": "existing-memberships-see-version-history", "threshold_match": 12, "threshold_review": 6,
+    report = {"scoring_version": "existing-memberships-see-version-history", "threshold_match": THRESHOLD_MATCH, "threshold_review": THRESHOLD_REVIEW,
               "records": len(predictions), "database_records": database_records,
               "missing_records": missing_records, "unlinked_records": unlinked_records,
               "pending_review": reviews, "review_rate": reviews / len(predictions),

@@ -1,8 +1,13 @@
 # Hospital PPRL and PostgreSQL matching broker
 
-The original application is retained: local hospital CSV processing, record-wise JSON delivery, the 14-token
-v4 scheme, PostgreSQL matching, global patient IDs and the React broker-dashboard.
-Security from the security branch is integrated around that workflow.
+Current scheme: **v7, 11 tokens, four groups, maximum score 23**.
+The token definitions and weights are the requested set. Matching requires at least
+12 points; review starts at 6. Group B is not mandatory. There is no fallback
+path for new submissions. Each group contributes its strongest matching token.
+
+See [the v7 guide](docs/v7-token-upgrade.md) for the exact tokens, upgrade and test
+instructions, and [CHANGED_FILES_V7.md](CHANGED_FILES_V7.md) for the change list.
+The hospital consolidation review and the secure broker delivery remain.
 
 ```text
 Hospital browser -> local hospital API -> cleaning -> combinations -> HMAC
@@ -90,16 +95,15 @@ Existing completed jobs and previously prepared review lists are not changed.
 Older waiting jobs can still be completed using their original choices; upload
 the source CSV as a new job to apply the reduced, ties-only review list. Rebuild
 with `docker compose up --build -d`; no database
-migration or volume reset is needed. Token definitions, scoring and broker
-matching are unchanged. Token 8 remains **last name + DOB + postcode** and token 9
-remains **first name + DOB + postcode**. A combination remains blank when any
-required field is missing. New tokens must be explicitly sent to the broker and
-are subject to its existing update and review rules.
+migration or volume reset is required by the code. For this new token scheme,
+regenerate all tokens as new jobs using v7. Token positions have changed: for
+example token7 is phone and token8 is email. Missing required components leave a
+combination blank. Existing memberships are not automatically reassessed or
+migrated. Use a separate test project and database for a clean comparison.
 
 The command-line pipeline also stops for conflicts (exit code 2) and writes a
 local conflict JSON report. To use the review dialog, upload the original CSV in
 the hospital workspace as a new job; the dialog cannot import a CLI output directory.
-See [CHANGES_CONSOLIDATION_REVIEW.md](CHANGES_CONSOLIDATION_REVIEW.md) for the file list.
 
 ## Verify
 
@@ -112,4 +116,26 @@ Database integration tests require a separate disposable `pprl_test*` database.
 They skip when `BROKER_TEST_DATABASE_URL` is not set. Stop with
 `docker compose down`; do not add `--volumes` unless deliberately deleting data.
 
-For the 14-token v4 definitions, upgrade limitations and reproducible evaluation, see [broker/README.md](broker/README.md#v4-combinations-and-scoring). Set `PPRL_TOKEN_VERSION=v4` in existing hospital configuration before rebuilding. Preserve credentials and certificates.
+## Upgrade from the previous scheme
+
+Preserve your key, key ID, service credentials and certificate bundle. Set
+`PPRL_TOKEN_VERSION=v7` in your existing `.env` and rebuild both hospital and
+broker services. Generate new tokens from the source CSVs; do not relabel older
+exports. Exports now have five metadata/identity columns plus token1 through
+token11, giving 16 columns. The JSON delivery sends all 11 positions per patient,
+including blank positions.
+
+New API submissions must be v7. Stored history and complete queues accepted
+under earlier versions retain their historical interpretation. A separate
+`historical_scoring.py` module exists only for those historical cases; it does
+not provide any fallback rule for v7.
+
+The archive contains source, configuration and synthetic input datasets, but
+omits generated runtime jobs, old evaluation outputs and caches. Preserve your
+existing runtime when applying changed source files to a working deployment.
+Certificates must come from your existing working installation.
+
+For a clean test, follow the separate-project instructions in the v7 guide.
+Run the unchanged read-only `backend/scripts/evaluate_demo.py` against that test
+broker after all hospital files have been submitted. It writes aggregate metrics
+and every cross-hospital pair to the evaluation CSV. It does not rerun linkage.
