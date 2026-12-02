@@ -1,0 +1,29 @@
+services:
+  backend:
+    image: pprl-backend
+    env_file:
+      - .env
+      - .env.local-hospital${LOCAL_HOSPITAL_ID}
+    environment:
+      HOSPITAL_ID: ${LOCAL_HOSPITAL_ID}
+      PPRL_RUNTIME_DIR: /app/runtime
+      PPRL_BROKER_URL: https://broker-proxy:8443
+      PPRL_TLS_DIR: /run/hospital-tls
+    volumes:
+      - ./backend/runtime-hospital${LOCAL_HOSPITAL_ID}:/app/runtime
+      - ./certs/unified/hospital${LOCAL_HOSPITAL_ID}:/run/hospital-tls/hospital${LOCAL_HOSPITAL_ID}:ro
+    networks:
+      default:
+        aliases: [hospital-backend]
+      broker-access: {}
+    restart: unless-stopped
+  frontend:
+    image: pprl-frontend
+    ports:
+      - "127.0.0.1:${LOCAL_HOSPITAL_PORT}:80"
+    depends_on: [backend]
+    restart: unless-stopped
+networks:
+  broker-access:
+    external: true
+    name: pprl_default

@@ -64,7 +64,12 @@ async def lifespan(app: FastAPI):
                     else:
                         item.update(status="failure", error="Processing was interrupted. Upload this file again.")
             finish_job(job)
+    stop = threading.Event()
+    worker = threading.Thread(target=information_retry_loop, args=(stop,), daemon=True)
+    worker.start()
     yield
+    stop.set()
+    worker.join(timeout=16)
 
 
 app = FastAPI(title="Hospital PPRL API", version="1.0.0", lifespan=lifespan)
@@ -396,3 +401,109 @@ def broker_results(job_id: str, file_id: str, offset: int = Query(0, ge=0), limi
     job, item = find_item(job_id, file_id)
     artifact_path(job, item, "tokens")
     return broker_client.results(RUNTIME / job_id / "files" / file_id / "broker_delivery.json", item["hospital_id"], offset, limit)
+
+
+def information_site():
+    site = os.environ.get("HOSPITAL_ID", "")
+    if not re.fullmatch(r"[0-9]+", site):
+        raise HTTPException(503, "Set HOSPITAL_ID to use patient information requests")
+    return site
+
+
+def information_file(kind, request_id, site):
+    request_id = str(uuid.UUID(str(request_id)))
+    if not re.fullmatch(r"[0-9]+", str(site)):
+        raise ValueError("Invalid hospital identity")
+    return RUNTIME / "information" / kind / f"{request_id}_{site}.json"
+
+
+def save_information(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def retry_information_responses():
+    site = information_site()
+    directory = RUNTIME / "information" / "outbox"
+    for path in directory.glob("*.json"):
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+            result = broker_client.information_request(site, "POST", f"/{uuid.UUID(item['request_id'])}/response", {"note": item["note"]})
+            if result.get("status") == "received":
+                path.unlink(missing_ok=True)
+        except (HTTPException, OSError, ValueError, KeyError):
+            continue
+
+
+def information_retry_loop(stop):
+    while not stop.is_set():
+        try:
+            retry_information_responses()
+        except HTTPException:
+            pass
+        stop.wait(5)
+
+
+class PatientInformationSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    patient_id: StrictStr
+
+
+class PatientInformationNote(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    note: StrictStr
+
+
+@app.get("/api/information-requests")
+def information_requests():
+    site = information_site()
+    data = broker_client.information_request(site, "GET", "")
+    for delivery in data.pop("deliveries", []):
+        try:
+            request_id, sender = str(uuid.UUID(delivery["request_id"])), delivery["site_id"]
+            path = information_file("received", request_id, sender)
+            if path.exists():
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if saved != delivery:
+                    continue
+            else:
+                save_information(path, delivery)
+            broker_client.information_request(site, "POST", f"/{request_id}/ack/{sender}")
+        except (HTTPException, OSError, ValueError, KeyError):
+            continue
+    for item in data["outgoing"]:
+        for recipient in item["recipients"]:
+            path = information_file("received", item["id"], recipient["site_id"])
+            if path.exists():
+                try:
+                    recipient["note"] = json.loads(path.read_text(encoding="utf-8"))["note"]
+                    recipient["status"] = "received"
+                except (OSError, ValueError, KeyError):
+                    pass
+    data["incoming"] = [item for item in data["incoming"] if not information_file("outbox", item["id"], site).exists()]
+    return data
+
+
+@app.post("/api/information-requests", status_code=201)
+def create_information_request(body: PatientInformationSearch):
+    return broker_client.information_request(information_site(), "POST", "", body.model_dump())
+
+
+@app.post("/api/information-requests/{request_id}/response")
+def respond_information_request(request_id: uuid.UUID, body: PatientInformationNote):
+    site = information_site()
+    # Confirm this hospital is a recipient before keeping a local response.
+    inbox = broker_client.information_request(site, "GET", "")["incoming"]
+    if not any(str(item["id"]) == str(request_id) for item in inbox):
+        raise HTTPException(404, "Request not found")
+    path = information_file("outbox", request_id, site)
+    item = {"request_id": str(request_id), "note": body.note.strip()}
+    if not item["note"] or len(item["note"]) > 10000:
+        raise HTTPException(422, "Note must contain 1 to 10000 characters")
+    if path.exists() and json.loads(path.read_text(encoding="utf-8")) != item:
+        raise HTTPException(409, "A response is already pending")
+    save_information(path, item)
+    retry_information_responses()
+    return {"status": "pending"}

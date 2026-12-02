@@ -452,3 +452,70 @@ function addBrokerControls(card, file, jobId) {
   controls.append(send, refresh); section.append(status, error, controls, output, paging); card.append(section);
   if (file.broker_delivery?.status === 'accepted') timer = setTimeout(load, 1000);
 }
+
+
+// Hospitals poll the durable broker queue using their configured hospital identity.
+async function informationPost(url, body) {
+  const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), signal: AbortSignal.timeout(15000)});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed');
+  return data;
+}
+let informationBusy = false;
+const seenInformationRequests = new Set();
+$('informationDialogClose').addEventListener('click', () => $('informationDialog').close());
+$('informationDialogView').addEventListener('click', () => { $('informationDialog').close(); $('informationIncoming').scrollIntoView({behavior: 'smooth'}); });
+async function refreshInformation() {
+  if (informationBusy) return;
+  try {
+    const data = await getJson('/api/information-requests');
+    $('informationError').textContent = '';
+    const incoming = $('informationIncoming');
+    const newRequests = data.incoming.filter(item => !seenInformationRequests.has(item.id));
+    data.incoming.forEach(item => seenInformationRequests.add(item.id));
+    if (newRequests.length && !$('informationDialog').open && !document.querySelector('dialog[open]')) {
+      const list = $('informationDialogList'); list.replaceChildren();
+      newRequests.forEach(item => list.append(el('p', '', `Hospital ${item.requester_site}: local patient ID ${item.patient_id}`)));
+      $('informationDialog').showModal();
+    }
+    if (incoming.contains(document.activeElement)) return;
+    // Preserve any note currently being typed while polling.
+    const drafts = new Map([...incoming.querySelectorAll('textarea')].map(t => [t.dataset.request, t.value]));
+    incoming.replaceChildren();
+    if (!data.incoming.length) incoming.append(el('p', 'result-details', 'No pending requests.'));
+    data.incoming.forEach(item => {
+      const box = el('form', 'information-item');
+      box.append(el('p', '', `Hospital ${item.requester_site} requests information for local patient ID ${item.patient_id}.`));
+      const note = el('textarea'); note.required = true; note.maxLength = 10000; note.dataset.request = item.id; note.value = drafts.get(item.id) || ''; note.setAttribute('aria-label', `Note for patient ${item.patient_id}`);
+      const button = el('button', 'button primary', 'Submit note'); button.type = 'submit';
+      box.append(note, button);
+      box.addEventListener('submit', async event => {
+        event.preventDefault(); informationBusy = true; button.disabled = true;
+        try { await informationPost(`/api/information-requests/${encodeURIComponent(item.id)}/response`, {note: note.value}); }
+        catch (error) { $('informationError').textContent = error.message; informationBusy = false; button.disabled = false; return; }
+        informationBusy = false; button.disabled = false; note.blur();
+        await refreshInformation();
+      });
+      incoming.append(box);
+    });
+    const outgoing = $('informationOutgoing'); outgoing.replaceChildren();
+    if (!data.outgoing.length) outgoing.append(el('p', 'result-details', 'No sent requests.'));
+    data.outgoing.forEach(item => {
+      const box = el('div', 'information-item'); box.append(el('strong', '', `Patient ID ${item.patient_id}`));
+      if (!item.recipients.length) box.append(el('p', '', 'No linked records at other hospitals.'));
+      item.recipients.forEach(recipient => {
+        box.append(el('p', '', `${recipient.status === 'received' ? 'Received from' : 'Waiting for'} hospital ${recipient.site_id}`));
+        if (recipient.note) box.append(el('p', 'result-details', recipient.note));
+      });
+      outgoing.append(box);
+    });
+  } catch (error) { $('informationError').textContent = error.message; }
+}
+$('informationSearch').addEventListener('submit', async event => {
+  event.preventDefault(); informationBusy = true;
+  try { await informationPost('/api/information-requests', {patient_id: $('informationPatient').value}); $('informationPatient').value = ''; }
+  catch (error) { $('informationError').textContent = error.message; informationBusy = false; return; }
+  informationBusy = false; await refreshInformation();
+});
+refreshInformation();
+setInterval(refreshInformation, 10000);

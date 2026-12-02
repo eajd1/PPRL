@@ -231,6 +231,8 @@ secrets/
 
 # Web application outputs
 /backend/runtime/
+/backend/runtime-hospital2/
+/backend/runtime-hospital3/
 /backend/src/data/
 *.zip
 

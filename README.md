@@ -113,3 +113,12 @@ They skip when `BROKER_TEST_DATABASE_URL` is not set. Stop with
 `docker compose down`; do not add `--volumes` unless deliberately deleting data.
 
 For the 14-token v4 definitions, upgrade limitations and reproducible evaluation, see [broker/README.md](broker/README.md#v4-combinations-and-scoring). Set `PPRL_TOKEN_VERSION=v4` in existing hospital configuration before rebuilding. Preserve credentials and certificates.
+
+
+## Patient information requests
+
+The broker stores linked identities in `patient_memberships` and `hospital_records`; a global match CSV is not required. After matching, a hospital can enter its own patient ID in **Get information for a patient ID**. The broker queues a request for each other linked hospital, using that hospital's own patient ID. Each hospital polls for requests while its workspace is open; a notification appears and staff can submit a separate note. The requester sees waiting and received statuses and the notes. The broker stores request metadata and response status in PostgreSQL, but never stores note contents there. Notes are held temporarily in broker memory during delivery. The responding hospital keeps a retry copy in `runtime/information/outbox` until the requesting hospital saves it in `runtime/information/received` and acknowledges delivery. Keep both hospital backends running for automatic retries; the requesting workspace must poll to receive notes.
+
+Set `HOSPITAL_ID` to the numeric identity of each hospital backend and configure its corresponding service credential and TLS certificate. The default combined demonstration backend has no hospital identity selected, so this feature requires `HOSPITAL_ID` even in that setup. For separate hospital instances, use the hospital deployment configuration with separate runtime storage and ports. Rebuild the services to apply the broker database migration.
+
+This prototype has hospital-level broker authentication but no individual user authentication or authorization in the hospital workspace. Notes and patient identifiers are stored in the broker database. Do not use real patient information until appropriate access controls, audit, retention and data protection have been implemented.

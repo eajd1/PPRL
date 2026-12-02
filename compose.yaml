@@ -5,6 +5,9 @@ services:
       dockerfile: backend/Dockerfile
     env_file:
       - .env
+    networks:
+      default:
+        aliases: [hospital-backend]
     environment:
       PPRL_RUNTIME_DIR: /app/runtime
       PPRL_BROKER_URL: https://broker-proxy:8443
