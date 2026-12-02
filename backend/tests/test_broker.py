@@ -417,12 +417,13 @@ def test_information_requests_are_routed_and_scoped(client):
     for site, pid in [("2", "two"), ("3", "three")]:
         inbox = client.get(url, headers=headers(site)).json()["incoming"]
         assert len(inbox) == 1 and inbox[0]["patient_id"] == pid
-    assert client.post(f"{url}/{rid}/response", headers=headers("1"), json={"note": "unauthorized"}).status_code == 404
-    assert client.post(f"{url}/{rid}/response", headers=headers("2"), json={"note": "A note"}).json()["status"] == "pending"
-    assert client.post(f"{url}/{rid}/response", headers=headers("2"), json={"note": "Changed"}).status_code == 409
+    envelope = {"algorithm": "RSA-OAEP-256+A256GCM", "encrypted_key": "a", "nonce": "b", "ciphertext": "c"}
+    assert client.post(f"{url}/{rid}/response", headers=headers("1"), json=envelope).status_code == 404
+    assert client.post(f"{url}/{rid}/response", headers=headers("2"), json=envelope).json()["status"] == "pending"
+    assert client.post(f"{url}/{rid}/response", headers=headers("2"), json={**envelope, "ciphertext": "changed"}).status_code == 409
     assert client.get(url, headers=headers("3")).json()["deliveries"] == []
     deliveries = client.get(url, headers=headers("1")).json()["deliveries"]
-    assert deliveries == [{"request_id": rid, "site_id": "2", "patient_id": "one", "note": "A note"}]
+    assert deliveries == [{"request_id": rid, "site_id": "2", "patient_id": "one", **envelope}]
     assert client.post(f"{url}/{rid}/ack/2", headers=headers("3")).status_code == 404
     assert client.post(f"{url}/{rid}/ack/2", headers=headers("1")).status_code == 200
     assert client.get(url, headers=headers("1")).json()["deliveries"] == []

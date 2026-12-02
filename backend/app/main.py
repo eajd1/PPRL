@@ -17,7 +17,7 @@ from typing import Annotated
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
-from src.hospital import pipeline, broker_client, cleaning
+from src.hospital import pipeline, broker_client, cleaning, information_crypto
 
 RUNTIME = Path(os.environ.get("PPRL_RUNTIME_DIR", Path(__file__).resolve().parents[1] / "runtime")).resolve()
 MAX_FILES = 20
@@ -50,7 +50,11 @@ def save_job(job: dict) -> None:
 async def lifespan(app: FastAPI):
     pipeline.validate_configuration()
     if os.environ.get("PPRL_BROKER_URL"):
-        for site in json.loads(os.environ.get("PPRL_BROKER_CREDENTIALS", "{}")):
+        configured_sites = json.loads(os.environ.get("PPRL_BROKER_CREDENTIALS", "{}"))
+        sites = [os.environ["HOSPITAL_ID"]] if os.environ.get("HOSPITAL_ID") else configured_sites
+        for site in sites:
+            if site not in configured_sites:
+                raise ValueError(f"Missing broker credential for hospital {site}")
             broker_client.tls_context(site)
     RUNTIME.mkdir(parents=True, exist_ok=True)
     # An interrupted local process cannot resume in-memory background work.
@@ -430,7 +434,7 @@ def retry_information_responses():
     for path in directory.glob("*.json"):
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
-            result = broker_client.information_request(site, "POST", f"/{uuid.UUID(item['request_id'])}/response", {"note": item["note"]})
+            result = broker_client.information_request(site, "POST", f"/{uuid.UUID(item['request_id'])}/response", item["envelope"])
             if result.get("status") == "received":
                 path.unlink(missing_ok=True)
         except (HTTPException, OSError, ValueError, KeyError):
@@ -464,12 +468,16 @@ def information_requests():
         try:
             request_id, sender = str(uuid.UUID(delivery["request_id"])), delivery["site_id"]
             path = information_file("received", request_id, sender)
+            envelope = {key: delivery[key] for key in ("algorithm", "encrypted_key", "nonce", "ciphertext")}
+            note = information_crypto.decrypt_note(envelope, request_id, sender, site)
+            saved_delivery = {"request_id": request_id, "site_id": sender,
+                              "patient_id": delivery["patient_id"], "note": note}
             if path.exists():
                 saved = json.loads(path.read_text(encoding="utf-8"))
-                if saved != delivery:
+                if saved != saved_delivery:
                     continue
             else:
-                save_information(path, delivery)
+                save_information(path, saved_delivery)
             broker_client.information_request(site, "POST", f"/{request_id}/ack/{sender}")
         except (HTTPException, OSError, ValueError, KeyError):
             continue
@@ -499,9 +507,12 @@ def respond_information_request(request_id: uuid.UUID, body: PatientInformationN
     if not any(str(item["id"]) == str(request_id) for item in inbox):
         raise HTTPException(404, "Request not found")
     path = information_file("outbox", request_id, site)
-    item = {"request_id": str(request_id), "note": body.note.strip()}
-    if not item["note"] or len(item["note"]) > 10000:
+    note = body.note.strip()
+    if not note or len(note) > 10000:
         raise HTTPException(422, "Note must contain 1 to 10000 characters")
+    request = next(item for item in inbox if str(item["id"]) == str(request_id))
+    item = {"request_id": str(request_id), "envelope": information_crypto.encrypt_note(
+        note, str(request_id), site, str(request["requester_site"]))}
     if path.exists() and json.loads(path.read_text(encoding="utf-8")) != item:
         raise HTTPException(409, "A response is already pending")
     save_information(path, item)

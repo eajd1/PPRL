@@ -8,30 +8,54 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from app import main
+from src.hospital import information_crypto
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 
 class InformationLocalTests(unittest.TestCase):
     def test_save_before_ack_and_retry_outbox(self):
         request_id = str(uuid.uuid4())
-        delivery = {"request_id": request_id, "site_id": "2", "patient_id": "local", "note": "private note"}
-        with tempfile.TemporaryDirectory() as tmp, patch.object(main, "RUNTIME", Path(tmp)), patch.dict("os.environ", {"HOSPITAL_ID": "1"}):
-            def broker(site, method, suffix, body=None):
-                if method == "GET":
-                    return {"incoming": [], "outgoing": [{"id": request_id, "recipients": [{"site_id": "2", "status": "waiting"}]}], "deliveries": [delivery]}
-                path = main.information_file("received", request_id, "2")
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), delivery)
-                raise HTTPException(503, "temporary outage")
-            with patch.object(main.broker_client, "information_request", side_effect=broker):
-                result = main.information_requests()
-            self.assertEqual(result["outgoing"][0]["recipients"][0]["note"], "private note")
-            outbox = main.information_file("outbox", request_id, "1")
-            main.save_information(outbox, {"request_id": request_id, "note": "retry me"})
-            with patch.object(main.broker_client, "information_request", return_value={"status": "pending"}):
-                main.retry_information_responses()
-            self.assertTrue(outbox.exists())
-            with patch.object(main.broker_client, "information_request", return_value={"status": "received"}):
-                main.retry_information_responses()
-            self.assertFalse(outbox.exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tls"
+            for site in ("1", "2"):
+                key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+                bundle = root / f"hospital{site}"
+                (bundle / "peers").mkdir(parents=True, exist_ok=True)
+                (bundle / "encryption.key").write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+                for sender in ("1", "2"):
+                    peer_dir = root / f"hospital{sender}" / "peers"
+                    peer_dir.mkdir(parents=True, exist_ok=True)
+                    (peer_dir / f"hospital{site}.pub").write_bytes(key.public_key().public_bytes(
+                        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+            runtime = Path(tmp) / "runtime"
+            environment = {"HOSPITAL_ID": "1", "PPRL_TLS_DIR": str(root)}
+            with patch.object(main, "RUNTIME", runtime), patch.dict("os.environ", environment):
+                envelope = information_crypto.encrypt_note("private note", request_id, "2", "1")
+                delivery = {"request_id": request_id, "site_id": "2", "patient_id": "local", **envelope}
+                self.assertEqual(information_crypto.decrypt_note(envelope, request_id, "2", "1"), "private note")
+                tampered = {**envelope, "ciphertext": envelope["ciphertext"][:-2] + "AA"}
+                with self.assertRaises(ValueError):
+                    information_crypto.decrypt_note(tampered, request_id, "2", "1")
+
+                def broker(site, method, suffix, body=None):
+                    if method == "GET":
+                        return {"incoming": [], "outgoing": [{"id": request_id, "recipients": [{"site_id": "2", "status": "waiting"}]}], "deliveries": [delivery]}
+                    path = main.information_file("received", request_id, "2")
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["note"], "private note")
+                    raise HTTPException(503, "temporary outage")
+                with patch.object(main.broker_client, "information_request", side_effect=broker):
+                    result = main.information_requests()
+                self.assertEqual(result["outgoing"][0]["recipients"][0]["note"], "private note")
+                outbox = main.information_file("outbox", request_id, "1")
+                main.save_information(outbox, {"request_id": request_id, "envelope": envelope})
+                with patch.object(main.broker_client, "information_request", return_value={"status": "pending"}):
+                    main.retry_information_responses()
+                self.assertTrue(outbox.exists())
+                with patch.object(main.broker_client, "information_request", return_value={"status": "received"}):
+                    main.retry_information_responses()
+                self.assertFalse(outbox.exists())
 
 
 if __name__ == "__main__":

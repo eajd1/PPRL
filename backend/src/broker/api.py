@@ -52,7 +52,10 @@ class InformationSearch(BaseModel):
 
 class InformationNote(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    note: str = Field(min_length=1, max_length=10000)
+    algorithm: str = Field(pattern=r"^RSA-OAEP-256\+A256GCM$")
+    encrypted_key: str = Field(min_length=1, max_length=1024)
+    nonce: str = Field(min_length=1, max_length=64)
+    ciphertext: str = Field(min_length=1, max_length=20000)
 
 
 def create_app(settings=None, start_worker=True):
@@ -210,7 +213,7 @@ def create_app(settings=None, start_worker=True):
                                   .order_by(InformationRequest.created_at.desc()).limit(200)).all()
             with pending_lock:
                 deliveries = [{"request_id": str(req.id), "site_id": r.site_id, "patient_id": req.requester_patient_id,
-                               "note": pending_notes[(str(req.id), r.site_id)]}
+                               **pending_notes[(str(req.id), r.site_id)]}
                               for req in db.scalars(select(InformationRequest).where(InformationRequest.requester_site == site))
                               for r in db.scalars(select(InformationRecipient).where(InformationRecipient.request_id == req.id))
                               if (str(req.id), r.site_id) in pending_notes]
@@ -228,9 +231,10 @@ def create_app(settings=None, start_worker=True):
                 return {"status": "received"}
             with pending_lock:
                 key = (str(request_id), site)
-                if key in pending_notes and pending_notes[key] != body.note:
+                envelope = body.model_dump()
+                if key in pending_notes and pending_notes[key] != envelope:
                     raise HTTPException(409, "A response is already pending")
-                pending_notes[key] = body.note
+                pending_notes[key] = envelope
             return {"status": "pending"}
 
     @app.post("/api/v1/information-requests/{request_id}/ack/{responding_site}")

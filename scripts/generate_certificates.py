@@ -61,8 +61,15 @@ def generate(destination: Path, hosts: list[str]):
         if identity != "broker":
             fingerprint = run("x509", "-in", bundle / "client.crt", "-noout", "-fingerprint", "-sha256")
             allowlist[fingerprint.split("=", 1)[1].replace(":", "").lower()] = identity
+            key(bundle / "encryption.key")
+            run("pkey", "-in", bundle / "encryption.key", "-pubout", "-out", bundle / "encryption.pub")
         (bundle / "request.csr").unlink()
         extension.unlink()
+    for identity in ("hospital1", "hospital2", "hospital3"):
+        peers = destination / identity / "peers"
+        peers.mkdir()
+        for peer in ("hospital1", "hospital2", "hospital3"):
+            shutil.copyfile(destination / peer / "encryption.pub", peers / f"{peer}.pub")
     (destination / "broker" / "allowlist.json").write_text(json.dumps(allowlist, indent=2), encoding="utf-8")
     print(f"Generated credentials in {destination}. Certificates expire after 90 days. Dashboard credential: .env.admin.")
 
