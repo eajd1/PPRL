@@ -33,7 +33,7 @@ def prepare_file(source: Path, data_dir: Path, *, overwrite: bool = False) -> di
 
 
 def finalize_file(summary: dict, data_dir: Path, *, key: bytes | None = None,
-                  resolutions: dict | None = None) -> dict:
+                  resolutions: dict | None = None, hospital_store=None, upload_id=None) -> dict:
     """Generate tokens once the prepared review has explicit local decisions."""
     key = validate_configuration() if key is None else key
     summary = dict(summary)
@@ -62,6 +62,8 @@ def finalize_file(summary: dict, data_dir: Path, *, key: bytes | None = None,
     report = tokens.tokenise_file(
         combination_path, data_dir / "tokens", data_dir / "token_reports", "hmac_sha256", key,
     )
+    if hospital_store is not None and upload_id:
+        summary["hospital_storage"] = hospital_store.confirm(upload_id, summary, resolutions)
     return {**summary, "status": "success", "token_file": report["token_file"],
             "token_report_file": str(data_dir / "token_reports" / f"{source.stem}_token_report.json"),
             "tokens_generated": sum(report["tokens_produced"].values()),
@@ -70,14 +72,16 @@ def finalize_file(summary: dict, data_dir: Path, *, key: bytes | None = None,
 
 
 def process_file(source: Path, data_dir: Path, *, overwrite: bool = False,
-                key: bytes | None = None) -> dict:
+                key: bytes | None = None, hospital_store=None, upload_id=None) -> dict:
     """Use unique most-frequent values automatically; pause only tied maxima."""
     key = validate_configuration() if key is None else key
     summary = prepare_file(source, data_dir, overwrite=overwrite)
+    if hospital_store is not None and upload_id:
+        summary["hospital_storage"] = hospital_store.save_prepared(upload_id, summary)
     if summary["conflict_patients"]:
         return {**summary, "status": "awaiting_review",
                 "token_version": tokens.TOKEN_SCHEME_VERSION, "key_id": tokens.TOKEN_KEY_ID}
-    return finalize_file(summary, data_dir, key=key)
+    return finalize_file(summary, data_dir, key=key, hospital_store=hospital_store, upload_id=upload_id)
 
 
 def main(argv: list[str] | None = None) -> int:

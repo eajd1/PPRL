@@ -102,6 +102,12 @@ function renderJob(job) {
     const title = el('div', 'file-copy'); title.append(el('h3', '', file.filename));
     if (file.hospital_id !== undefined) title.append(el('div', 'file-meta', `Hospital ${file.hospital_id}`));
     head.append(title, el('span', `status-badge ${file.status}`, { success: 'Success', failure: 'Failed', queued: 'Queued', processing: 'Processing', awaiting_review: 'Review required' }[file.status] || file.status)); card.append(head);
+    if (file.hospital_storage?.visit_rows !== undefined) {
+      const saved = file.hospital_storage;
+      card.append(el('p', 'result-details', saved.status === 'stored'
+        ? `${saved.patients} patients and ${saved.visit_rows} visit rows saved in the hospital database.`
+        : `${saved.visit_rows} visit rows saved locally. Patient details will be confirmed after local review.`));
+    }
     if (file.status === 'success') {
       const metrics = el('div', 'metrics');
       for (const [value, label] of [[file.input_rows, 'Uploaded rows'], [file.patients, 'Unique patients'], [file.tokens_generated, 'Tokens generated']]) {

@@ -9,9 +9,12 @@ services:
       - pgadmin-state:/var/lib/pgadmin
     networks:
       - broker-private
+      - hospital-private
       - pgadmin-web
     depends_on:
       postgres:
+        condition: service_healthy
+      hospital-postgres:
         condition: service_healthy
     restart: unless-stopped
 

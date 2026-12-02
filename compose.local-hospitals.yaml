@@ -3,6 +3,7 @@ services:
     image: pprl-backend
     env_file:
       - .env
+      - .env.hospital-db
       - .env.local-hospital${LOCAL_HOSPITAL_ID}
     environment:
       HOSPITAL_ID: ${LOCAL_HOSPITAL_ID}
@@ -16,14 +17,36 @@ services:
       default:
         aliases: [hospital-backend]
       broker-access: {}
+      hospital-private: {}
+    depends_on:
+      hospital-postgres:
+        condition: service_healthy
     restart: unless-stopped
+  hospital-postgres:
+    networks: [hospital-private]
+    image: postgres:17-alpine
+    env_file:
+      - .env.hospital-postgres
+    volumes:
+      - pprl-hospital-db:/var/lib/postgresql/data
+      - ./backend/hospital-db-init.sh:/docker-entrypoint-initdb.d/10-hospital-app.sh:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
   frontend:
     image: pprl-frontend
     ports:
       - "127.0.0.1:${LOCAL_HOSPITAL_PORT}:80"
     depends_on: [backend]
     restart: unless-stopped
+volumes:
+  pprl-hospital-db:
 networks:
+  hospital-private:
+    internal: true
   broker-access:
     external: true
     name: pprl_default

@@ -35,6 +35,7 @@ python scripts/generate_certificates.py --broker-host broker-proxy --broker-host
 Then:
 
 ```powershell
+python scripts/configure_hospital_database.py
 certutil -user -addstore Root certs/unified/ca/ca.crt
 docker compose up --build -d
 ```
@@ -42,6 +43,59 @@ docker compose up --build -d
 - Hospital: http://localhost:8082
 - Original broker dashboard: https://localhost:9443
 - Dashboard login: `BROKER_ADMIN_TOKEN` from `.env.admin` in the dashboard form.
+
+## Hospital database
+
+Run `python scripts/configure_hospital_database.py` before starting this version,
+including when updating an existing installation. It creates `.env.hospital-db`
+and `.env.hospital-postgres` with separate application and administrator passwords.
+Existing settings are kept and passwords are not printed.
+
+`hospital-postgres` stores the hospital data in the `pprl-hospital-db` volume.
+It has no published port. The hospital backend and the optional pgAdmin service join its private network;
+the broker keeps its existing database and is not connected to this one.
+
+Uploads are recorded immediately. After cleaning, accepted visit rows are saved
+even if consolidation needs review. Confirmed patient details are saved after
+local review and token generation succeed. The tables are `uploads`, `patients`,
+`patient_visits`, `upload_visits` and `patient_versions`, under schema `hospital`.
+Patients are identified by hospital ID and local patient ID. Identical cleaned
+rows are reused on re-upload, while upload and patient-version history remain.
+Without a stable visit ID, changed rows are retained as distinct observations.
+Clinical date and text columns are preserved as supplied; they are not given
+additional clinical validation by this storage step.
+
+The existing upload page shows the saved patient and visit-row counts. To check
+the database directly:
+
+```powershell
+docker compose exec hospital-postgres psql -U hospital_admin -d hospital_data -c "SELECT status, hospital_id, patient_count, accepted_rows FROM hospital.uploads;"
+```
+
+Patient names, DOB, contact details and healthcare identifiers are saved in
+`patient_versions.proposed_details` and `patient_versions.confirmed_details`.
+`patients.current_version_id` points to the current confirmed details. Each cleaned
+visit also keeps its observed values in `patient_visits.data`.
+
+For pgAdmin, run `docker compose -f compose.yaml -f compose.pgadmin.yaml up -d`
+and open http://localhost:5050. Register host `hospital-postgres`, port `5432`,
+database `hospital_data`, username `hospital_app`, and the `HOSPITAL_DB_PASSWORD`
+from `.env.hospital-postgres`. Tables are under schema `hospital`.
+
+The standalone `compose.local-hospitals.yaml` also includes the hospital database.
+Keep using a different Compose project name (`-p hospital1`, `-p hospital2`, etc.)
+for each hospital so its database volume and private network remain separate.
+Run the credential setup above before starting these hospital containers and
+rebuild the `pprl-backend` image from this source before recreating them.
+The existing encrypted information-request and retry flow is unchanged.
+
+The shared demo separates simulated hospitals by `hospital_id`; its combined
+backend mounts each hospital's TLS bundle separately. Real hospital nodes should
+use separate deployments and databases. Uploads are stored locally;
+this change does not add clinical data sharing or a public patient-data API.
+Existing completed jobs are not imported automatically. Upload their original
+CSVs as new jobs to save them. Keep different synthetic test populations in
+separate test databases. No broker volume reset is needed.
 
 Upload the synthetic CSVs in `backend/dataset/`, then use **Send to broker** and
 **View / refresh broker results**. Hospital raw data stays local; individual JSON token records are

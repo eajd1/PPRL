@@ -5,3 +5,5 @@ pandas==2.2.3
 python-dotenv==1.2.2
 httpx==0.28.1
 cryptography==46.0.3
+SQLAlchemy==2.0.48
+psycopg[binary]==3.2.13

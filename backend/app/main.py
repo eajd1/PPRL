@@ -17,7 +17,7 @@ from typing import Annotated
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
-from src.hospital import pipeline, broker_client, cleaning, information_crypto
+from src.hospital import pipeline, broker_client, cleaning, information_crypto, database
 
 RUNTIME = Path(os.environ.get("PPRL_RUNTIME_DIR", Path(__file__).resolve().parents[1] / "runtime")).resolve()
 MAX_FILES = 20
@@ -57,6 +57,7 @@ async def lifespan(app: FastAPI):
                 raise ValueError(f"Missing broker credential for hospital {site}")
             broker_client.tls_context(site)
     RUNTIME.mkdir(parents=True, exist_ok=True)
+    app.state.hospital_store = database.configured_store()
     # An interrupted local process cannot resume in-memory background work.
     for manifest in RUNTIME.glob("*/job.json"):
         job = json.loads(manifest.read_text(encoding="utf-8"))
@@ -67,13 +68,20 @@ async def lifespan(app: FastAPI):
                         item.update(status="awaiting_review", review_error="Token generation was interrupted. Review and continue again.")
                     else:
                         item.update(status="failure", error="Processing was interrupted. Upload this file again.")
+                    if item.get("_hospital_upload_id") and app.state.hospital_store:
+                        app.state.hospital_store.mark(item["_hospital_upload_id"], item["status"])
             finish_job(job)
     stop = threading.Event()
     worker = threading.Thread(target=information_retry_loop, args=(stop,), daemon=True)
     worker.start()
-    yield
-    stop.set()
-    worker.join(timeout=16)
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=16)
+        if app.state.hospital_store:
+            app.state.hospital_store.close()
+        app.state.hospital_store = None
 
 
 app = FastAPI(title="Hospital PPRL API", version="1.0.0", lifespan=lifespan)
@@ -147,6 +155,25 @@ def finish_job(job: dict) -> None:
     save_job(job)
 
 
+def storage_context(job, item):
+    store = getattr(app.state, "hospital_store", None)
+    if store is not None:
+        item["_hospital_upload_id"] = store.register_upload(
+            job["job_id"], item["file_id"], RUNTIME / job["job_id"] / item["input_path"])
+    return store, item.get("_hospital_upload_id")
+
+
+def mark_storage_failure(item, status="failure"):
+    store = getattr(app.state, "hospital_store", None)
+    if store is not None and item.get("_hospital_upload_id"):
+        try:
+            store.mark(item["_hospital_upload_id"], status)
+        except database.HospitalStorageError:
+            pass
+        if item.get("hospital_storage"):
+            item["hospital_storage"] = {**item["hospital_storage"], "status": status}
+
+
 def process_job(job_id: str) -> None:
     with PROCESSING_SLOTS, job_lock(job_id):
         job = read_job(job_id)
@@ -159,7 +186,13 @@ def process_job(job_id: str) -> None:
             save_job(job)
             root = RUNTIME / job_id
             try:
-                result = pipeline.process_file(root / item["input_path"], root / "files" / item["file_id"] / "output")
+                store, upload_id = storage_context(job, item)
+                if store is not None:
+                    store.mark(upload_id, "processing")
+                result = pipeline.process_file(root / item["input_path"], root / "files" / item["file_id"] / "output",
+                                               hospital_store=store, upload_id=upload_id)
+                if result.get("hospital_storage"):
+                    item["hospital_storage"] = result["hospital_storage"]
                 if result["status"] == "awaiting_review":
                     review_bytes = Path(result["conflicts_file"]).read_bytes()
                     item.update(status="awaiting_review", hospital_id=result["hospital_id"],
@@ -183,11 +216,16 @@ def process_job(job_id: str) -> None:
                     "token_report": str(Path(result["token_report_file"]).relative_to(root)),
                     "cleaning_report": str(Path(result["report_file"]).relative_to(root)),
                 }
+            except database.HospitalStorageError:
+                item.update(status="failure", error="Hospital data could not be saved. Check the hospital database and upload this file again.")
+                mark_storage_failure(item)
             except ValueError as exc:
                 message = str(exc).replace(str(root), "job folder")
                 item.update(status="failure", error=message[:800])
+                mark_storage_failure(item)
             except Exception:
                 item.update(status="failure", error="This file could not be processed. Check its format and retry.")
+                mark_storage_failure(item)
             save_job(job)
         finish_job(job)
 
@@ -235,8 +273,15 @@ def resume_tokenisation(job_id, file_id):
         root = RUNTIME / job_id
         destination = root / "files" / file_id / f"output_resolved_{uuid.uuid4().hex}"
         try:
+            store, upload_id = storage_context(job, item)
+            if store is not None:
+                # Also imports preparations made before database storage was enabled.
+                store.save_prepared(upload_id, item["_preparation"])
             result = pipeline.finalize_file(item["_preparation"], destination,
-                                            resolutions=item["_resolution_choices"])
+                                            resolutions=item["_resolution_choices"],
+                                            hospital_store=store, upload_id=upload_id)
+            if result.get("hospital_storage"):
+                item["hospital_storage"] = result["hospital_storage"]
             report = json.loads(Path(result["report_file"]).read_text(encoding="utf-8"))
             item.update(status="success", hospital_id=result["hospital_id"],
                         input_rows=result["input_rows"], cleaned_rows=result["cleaned_visit_rows"],
@@ -252,7 +297,8 @@ def resume_tokenisation(job_id, file_id):
             item.pop("review_error", None)
         except Exception:
             # The original preparation and decisions remain available for retry.
-            item.update(status="awaiting_review", review_error="Token generation failed. Your local review choices are saved. Check configuration and try again.")
+            item.update(status="awaiting_review", review_error="Token generation or local data storage failed. Your review choices are saved. Check configuration and try again.")
+            mark_storage_failure(item, "awaiting_review")
         finish_job(job)
 
 
@@ -289,8 +335,15 @@ def consolidation_resolutions(job_id: str, file_id: str, body: ResolutionRequest
 
 @app.get("/api/health")
 def health():
+    store = getattr(app.state, "hospital_store", None)
+    if store is not None:
+        try:
+            store.check()
+        except database.HospitalStorageError:
+            raise HTTPException(503, "Hospital database is unavailable") from None
     return {"status": "ok", "token_version": pipeline.tokens.TOKEN_SCHEME_VERSION,
-            "key_id": pipeline.tokens.TOKEN_KEY_ID, "max_files": MAX_FILES, "max_file_bytes": MAX_BYTES}
+            "key_id": pipeline.tokens.TOKEN_KEY_ID, "max_files": MAX_FILES, "max_file_bytes": MAX_BYTES,
+            "hospital_database": "connected" if store is not None else "not_configured"}
 
 
 @app.post("/api/jobs", status_code=202)
@@ -322,6 +375,11 @@ async def create_job(background_tasks: BackgroundTasks, files: Annotated[list[Up
             if not size:
                 raise ValueError("This file is empty.")
             item.update(input_path=str(path.relative_to(root)), size_bytes=size)
+            store, upload_id = storage_context(job, item)
+            if store is not None:
+                item["hospital_storage"] = {"status": "uploaded"}
+        except database.HospitalStorageError:
+            item.update(status="failure", error="Hospital data could not be saved. Check the hospital database and upload this file again.")
         except ValueError as exc:
             item.update(status="failure", error=str(exc))
             # Remove any partial upload; it is never processed.
