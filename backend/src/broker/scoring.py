@@ -1,24 +1,25 @@
-"""Replaceable scorer; hashes are compared for equality, never textual distance."""
+"""Current 11-token scoring with no fallback or mandatory Group B contribution."""
 from typing import Protocol
+from . import historical_scoring
 
-SCORING_VERSION = "grouped-24-v4-1"
-# Each group contributes its strongest agreeing rule, with document caps 8/5/5/5/1.
+TOKEN_VERSION = "v7"
+SCORING_VERSION = "grouped-23-v7-3"
+THRESHOLD_MATCH = 10
+THRESHOLD_REVIEW = 6
+GROUP_LABELS = ("A", "B", "C", "D")
 GROUPS = (
-    ((1, 8), (2, 8), (3, 6), (4, 6)),
-    ((5, 5), (6, 3), (7, 3), (8, 3), (9, 3)),
-    ((10, 5), (12, 4)),
-    ((11, 5), (13, 4)),
-    ((14, 1),),
+    ((1, 8), (2, 7), (3, 8), (4, 7)),
+    ((5, 4), (6, 3), (9, 3), (10, 3), (11, 5)),
+    ((7, 5),),
+    ((8, 5),),
 )
-# Frozen for previously accepted v3 queue entries and baseline evaluation only.
-LEGACY_V3_GROUPS = (
-    ((1, 4), (2, 2), (3, 4), (4, 4)),
-    ((5, 5), (6, 2), (7, 5), (21, 5), (22, 2), (23, 5)),
-    ((8, 3), (9, 3), (10, 3), (11, 1)),
-    ((12, 4), (13, 3), (14, 4)),
-    ((15, 2), (16, 1), (17, 2), (18, 2)),
-    ((19, 6), (20, 6), (24, 6), (25, 6)),
-)
+MAX_SCORE = sum(max(weight for _, weight in group) for group in GROUPS)
+
+
+def scheme_definition(version):
+    if version == TOKEN_VERSION:
+        return 11, GROUPS, SCORING_VERSION
+    return historical_scoring.scheme_definition(version)
 
 
 class Scorer(Protocol):
@@ -27,14 +28,25 @@ class Scorer(Protocol):
 
 class WeightedScorer:
     def score(self, left, right):
-        compatible = all(getattr(left, k) == getattr(right, k) for k in ("token_version", "key_id", "method"))
-        groups = GROUPS if left.token_version == "v4" else LEGACY_V3_GROUPS
-        scoring_version = SCORING_VERSION if left.token_version == "v4" else "grouped-24-v2"
-        compatible &= left.token_version in {"v3", "v4"}
-        matches = [i + 1 for i, (a, b) in enumerate(zip(left.tokens, right.tokens)) if compatible and a and a == b]
-        scores = []
-        for group in groups:
-            scores.append(max([weight for position, weight in group if position in matches], default=0))
+        # Accepted historical queues keep their original interpretation.
+        # New API submissions are restricted to v7 by the input validators.
+        if left.token_version != TOKEN_VERSION:
+            return historical_scoring.WeightedScorer().score(left, right)
+        compatible = (
+            all(getattr(left, key) == getattr(right, key)
+                for key in ("token_version", "key_id", "method"))
+            and len(left.tokens) == 11 and len(right.tokens) == 11
+        )
+        matches = [i + 1 for i, (a, b) in enumerate(zip(left.tokens, right.tokens))
+                   if compatible and a and a == b]
+        scores = [max((weight for position, weight in group if position in matches), default=0)
+                  for group in GROUPS]
         total = sum(scores)
-        return {"scoring_version": scoring_version, "score": total, "matched_tokens": matches, "group_scores": scores,
-                "compatible": compatible, "classification": "match" if total >= 12 and sum(v > 0 for v in scores) >= 2 else "review" if total >= 6 else "below_threshold"}
+        classification = ("match" if compatible and total >= THRESHOLD_MATCH
+                          else "review" if compatible and total >= THRESHOLD_REVIEW
+                          else "below_threshold")
+        return {"scoring_version": SCORING_VERSION, "score": total,
+                "max_score": MAX_SCORE, "group_labels": list(GROUP_LABELS),
+                "matched_tokens": matches, "group_scores": scores,
+                "compatible": compatible, "classification": classification,
+                "decision_basis": "incompatible" if not compatible else "weighted_score"}

@@ -22,9 +22,9 @@ from src.hospital.combining import build_combination_strings
 
 
 def row(site="1", pid="001", seed="person", positions=None):
-    positions = set(range(1, 15)) if positions is None else set(positions)
-    return {"site_id": site, "local_patient_id": pid, "token_version": "v4", "key_id": "test-key", "method": "hmac_sha256",
-            **{f"token{i}": hashlib.sha256(f"{seed}:{i}".encode()).hexdigest() if i in positions else "" for i in range(1, 15)}}
+    positions = set(range(1, 12)) if positions is None else set(positions)
+    return {"site_id": site, "local_patient_id": pid, "token_version": "v7", "key_id": "test-key", "method": "hmac_sha256",
+            **{f"token{i}": hashlib.sha256(f"{seed}:{i}".encode()).hexdigest() if i in positions else "" for i in range(1, 12)}}
 
 
 def csv_bytes(rows):
@@ -41,7 +41,7 @@ def config():
 
 
 def as_version(r):
-    return SimpleNamespace(tokens=[r[f"token{i}"] for i in range(1, 15)], **{k: r[k] for k in ("key_id", "method", "token_version")})
+    return SimpleNamespace(tokens=[r[f"token{i}"] for i in range(1, 12)], **{k: r[k] for k in ("key_id", "method", "token_version")})
 
 
 def test_hospital_export_is_accepted_by_broker(tmp_path):
@@ -58,12 +58,12 @@ def test_hospital_export_is_accepted_by_broker(tmp_path):
     records, duplicates = validate_csv(data, "1", config())
     assert duplicates == 0 and len(records) == 1
     assert records[0]["local_patient_id"] == "001"
-    assert len(records[0]) == 19
-    assert all(len(records[0][f"token{i}"]) == 64 for i in range(1, 15))
+    assert len(records[0]) == 16
+    assert all(len(records[0][f"token{i}"]) == 64 for i in range(1, 12))
 
 
 def test_validation_rejects_old_or_incomplete_exports():
-    for remove in [("token_version", "key_id", "method"), ("token14",), ("token13",)]:
+    for remove in [("token_version", "key_id", "method"), ("token10",), ("token11",)]:
         values = {k: v for k, v in row().items() if k not in remove}
         out = io.StringIO(newline="")
         writer = csv.DictWriter(out, fieldnames=list(values))
@@ -75,15 +75,15 @@ def test_validation_rejects_old_or_incomplete_exports():
 
 def test_missing_fields_are_not_hashed():
     assert all(not v for v in build_combination_strings({}).values())
-    assert build_combination_strings({"first_name": "a", "last_name": "b", "fake_medicare_id": "1234567890"})["medicare_last_first_initial"]
+    assert build_combination_strings({"first_name": "a", "last_name": "b", "fake_medicare_id": "1234567890"})["medicare_initials"]
 
 
 def test_group_caps_and_thresholds():
     scorer = WeightedScorer()
-    assert scorer.score(as_version(row()), as_version(row()))["score"] == 24
-    for positions, expected, classification in [([3, 4], 6, "review"), ([1, 5], 13, "match"),
-                                                ([3, 5, 14], 12, "match"), ([1, 2, 3, 4], 8, "review"),
-                                                ([3, 10], 11, "review"), ([5], 5, "below_threshold"), ([], 0, "below_threshold")]:
+    assert scorer.score(as_version(row()), as_version(row()))["score"] == 23
+    for positions, expected, classification in [([3, 4], 8, "review"), ([1, 5], 12, "match"),
+                                                ([2, 7], 12, "match"), ([1, 2, 3, 4], 8, "review"),
+                                                ([3, 10], 11, "review"), ([11], 5, "below_threshold"), ([], 0, "below_threshold")]:
         result = scorer.score(as_version(row()), as_version(row(positions=positions)))
         assert (result["score"], result["classification"]) == (expected, classification)
     other = row(); other["key_id"] = "different"
@@ -94,13 +94,13 @@ def test_validation_and_duplicate_handling():
     settings = config()
     rows, count = validate_csv(csv_bytes([row(), row()]), "1", settings)
     assert count == 1 and rows[0]["local_patient_id"] == "001"
-    for bad in [row(site="2"), row(pid=""), {**row(), "token1": "invalid"}, {**row(), "token14": "invalid"}, {**row(), "token_version": "v2"}]:
+    for bad in [row(site="2"), row(pid=""), {**row(), "token1": "invalid"}, {**row(), "token11": "invalid"}, {**row(), "token_version": "v2"}]:
         with pytest.raises(ValidationError):
             validate_csv(csv_bytes([bad]), "1", settings)
     with pytest.raises(ValidationError):
         validate_csv(csv_bytes([row(), row(seed="different")]), "1", settings)
     with pytest.raises(ValidationError):
-        validate_csv(csv_bytes([row()]).replace(b"token14", b"token13"), "1", settings)
+        validate_csv(csv_bytes([row()]).replace(b"token11", b"token10"), "1", settings)
     assert validate_csv(csv_bytes([row(positions=[])]), "1", settings)[0]
     settings.max_rows = 1
     with pytest.raises(ValidationError):
@@ -179,12 +179,12 @@ def test_equal_local_ids_not_identity_evidence(client):
 
 def test_private_healthcare_evidence_is_stored_and_links_hospitals(client):
     from src.broker.models import RecordToken, Assessment
-    a = submit(client, [row(positions=[2, 10])]); process(client)
-    b = submit(client, [row("2", "different", positions=[2, 10])], "2"); process(client)
+    a = submit(client, [row(positions=[3, 7])]); process(client)
+    b = submit(client, [row("2", "different", positions=[3, 7])], "2"); process(client)
     assert result(client, a["id"])[0]["global_patient_id"] == result(client, b["id"], "2")[0]["global_patient_id"]
     with client.app.state.sessions() as db:
-        assert set(db.scalars(select(RecordToken.position))) == {2, 10}
-        assert all(len(v.tokens) == 14 for v in db.scalars(select(RecordVersion)))
+        assert set(db.scalars(select(RecordToken.position))) == {3, 7}
+        assert all(len(v.tokens) == 11 for v in db.scalars(select(RecordVersion)))
         assert db.scalar(select(Assessment.score)) == 13
 
 
@@ -212,7 +212,42 @@ def test_v3_queue_and_snapshots_remain_readable(client):
     with client.app.state.sessions() as db:
         record=db.scalar(select(HospitalRecord).where(HospitalRecord.site_id=="1"))
         assert db.get(RecordVersion,record.matching_version_id).token_version=="v3"
-        assert db.get(RecordVersion,record.latest_version_id).token_version=="v4"
+        assert db.get(RecordVersion,record.latest_version_id).token_version=="v7"
+
+
+def test_v4_accepted_queue_uses_frozen_layout_and_scorer(client):
+    from src.broker.models import Assessment
+    ids=[]
+    for site in ('1','2'):
+        incoming=row(site,pid='historical')
+        accepted=submit(client,[incoming],site)
+        old={**incoming, **{f'token{i}':hashlib.sha256(f'legacy:{i}'.encode()).hexdigest() for i in range(1,15)}}
+        old['token_version']='v4'
+        with client.app.state.sessions.begin() as db:
+            submission=db.get(Submission,uuid.UUID(accepted['id']))
+            submission.payload=[old]
+        process(client)
+        ids.append(result(client,accepted['id'],site)[0]['global_patient_id'])
+    assert ids[0]==ids[1]
+    with client.app.state.sessions() as db:
+        assert all(len(v.tokens)==14 for v in db.scalars(select(RecordVersion)))
+        assert db.scalar(select(Assessment.scoring_version))=='grouped-24-v4-1'
+    # Updating a member cannot silently switch or reassign an old group.
+    updated=submit(client,[row(pid='historical')]);process(client)
+    item=result(client,updated['id'])[0]
+    assert item['global_patient_id']==ids[0] and item['status']=='pending_review'
+
+
+def test_new_group_a_caps_without_fallback(client):
+    from src.broker.models import RecordToken, Assessment
+    first=submit(client,[row(positions=[1,2,3,4])]);process(client)
+    second=submit(client,[row('2',positions=[1,2,3,4])],'2');process(client)
+    assert result(client,first['id'])[0]['global_patient_id']
+    assert result(client,second['id'],'2')[0]['global_patient_id'] is None
+    with client.app.state.sessions() as db:
+        assert set(db.scalars(select(RecordToken.position)))=={1,2,3,4}
+        assert db.scalar(select(Assessment.score))==8
+        assert db.scalar(select(Assessment.scoring_version))=='grouped-23-v7-1'
 
 
 def test_review_range_and_blank_records(client):
@@ -329,13 +364,13 @@ def record_headers(records, key, index, site="1", digest=None):
     from src.broker.record_transport import record_digest
     return {"Authorization": f"Bearer hospital-{site}", "Idempotency-Key": key,
             "X-Submission-Digest": digest or record_digest(records),
-            "X-Record-Index": str(index), "X-Token-Index": str(index % 14 + 1),
+            "X-Record-Index": str(index), "X-Token-Index": str(index % 11 + 1),
             "X-Token-Count": str(len(records)), "X-Original-Filename": "hospital1.csv",
-            "X-Token-Version": "v4", "X-Key-ID": "test-key", "X-Method": "hmac_sha256"}
+            "X-Token-Version": "v7", "X-Key-ID": "test-key", "X-Method": "hmac_sha256"}
 
 
 def json_tokens(pid="000123"):
-    return [{"hospitalID": "hospital1", "patientID": pid, "token": "a" * 64 if i == 0 else ""} for i in range(14)]
+    return [{"hospitalID": "hospital1", "patientID": pid, "token": "a" * 64 if i == 0 else ""} for i in range(11)]
 
 
 def test_json_records_are_durable_idempotent_and_only_match_when_complete(database, client):
@@ -343,7 +378,7 @@ def test_json_records_are_durable_idempotent_and_only_match_when_complete(databa
     sid = None
     # A first receiver restart must preserve every partial token, including blanks.
     with TestClient(create_app(config(), start_worker=False)) as client:
-        for index in reversed(range(12)):
+        for index in reversed(range(6)):
             response = client.post("/api/v1/submissions/records", json=records[index], headers=record_headers(records, key, index))
             assert response.status_code == 202, response.text
             assert response.json()["status"] == "receiving"
@@ -352,11 +387,11 @@ def test_json_records_are_durable_idempotent_and_only_match_when_complete(databa
         conflict = {**records[0], "token": "b" * 64}
         assert client.post("/api/v1/submissions/records", json=conflict, headers=record_headers(records, key, 0)).status_code == 409
     with TestClient(create_app(config(), start_worker=False)) as client:
-        for index in range(14):
+        for index in range(11):
             response = client.post("/api/v1/submissions/records", json=records[index], headers=record_headers(records, key, index))
             assert response.status_code == 202, response.text
             assert response.json()["id"] == sid
-        assert response.json()["received_count"] == 14
+        assert response.json()["received_count"] == 11
         assert response.json()["status"] == "queued"
         assert process_next(client.app.state.sessions)
         replay = client.post("/api/v1/submissions/records", json=records[0], headers=record_headers(records, key, 0))
@@ -368,7 +403,7 @@ def test_json_records_are_durable_idempotent_and_only_match_when_complete(databa
         with client.app.state.sessions() as db:
             from src.broker.models import IncomingToken
             staged = list(db.scalars(select(IncomingToken).where(IncomingToken.submission_id == uuid.UUID(sid))))
-            assert len(staged) == 14 and sum(item.value == "" for item in staged) == 13
+            assert len(staged) == 11 and sum(item.value == "" for item in staged) == 10
 
 
 def test_json_record_rejects_identity_metadata_and_changed_content(database, client):
@@ -396,7 +431,7 @@ def test_json_record_rejects_identity_metadata_and_changed_content(database, cli
 def test_json_transfer_digest_is_checked_before_matching(database, client):
     records, key = json_tokens(), uuid.uuid4().hex
     with TestClient(create_app(config(), start_worker=False)) as client:
-        for index in range(14):
+        for index in range(11):
             response = client.post("/api/v1/submissions/records", json=records[index],
                                    headers=record_headers(records, key, index, digest="0" * 64))
         assert response.status_code == 422

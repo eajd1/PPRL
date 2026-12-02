@@ -20,7 +20,7 @@ const patients=Array.from({length:11},(_,i)=>({hospital_id:'2',local_patient_id:
   field:'first_name',resolution:'tie',suggested_value:null,values:[{value:'ram',count:2},{value:'raymon',count:2}]
 }]}));
 const file={file_id:'001',filename:'hospital2.csv',hospital_id:'2',status:'awaiting_review',conflict_patients:11,conflict_fields:11};
-let finalJob={job_id:'a'.repeat(32),status:'success',files:[{...file,status:'success',input_rows:44,patients:11,tokens_generated:88,token_version:'v4',key_id:'test',resolved_conflict_fields:11,downloads:{tokens:'/tokens',token_report:'/report',cleaning_report:'/cleaning'},preview_url:'/preview'}]};
+let finalJob={job_id:'a'.repeat(32),status:'success',files:[{...file,status:'success',input_rows:44,patients:11,tokens_generated:88,token_version:'v7',key_id:'test',resolved_conflict_fields:11,downloads:{tokens:'/tokens',token_report:'/report',cleaning_report:'/cleaning'},preview_url:'/preview'}]};
 let savedChoices={}, failPage=false, failBulkPage=false, posted;
 const context=vm.createContext({document:{getElementById:id=>{
   assert.ok(elements[id],`Missing HTML element: ${id}`);return elements[id];

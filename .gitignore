@@ -262,4 +262,8 @@ broker-dashboard/test-results/
 broker-dashboard/playwright-report/
 uploaded-job-files/*
 
+/backend/dataset/*
+!/backend/dataset/dataset_generator.py
+/backend/tests/fixtures/*
+
 *.dump

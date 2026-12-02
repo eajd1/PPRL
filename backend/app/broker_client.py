@@ -22,12 +22,14 @@ def encode_record(hospital_id: str, record: dict) -> bytes:
 def make_payload(token_file: Path, filename: str, submission_id: str) -> dict:
     with token_file.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        columns = [f"token{i}" for i in range(1, 21)]
+        columns = [f"token{i}" for i in range(1, 12)]
         if not set(columns + ["local_patient_id", "method", "key_id", "token_version"]).issubset(reader.fieldnames or []):
             raise ValueError("Unexpected token output format")
         records, metadata = [], None
         for row in reader:
             current = {key: row[key] for key in ("method", "key_id", "token_version")}
+            if current["token_version"] != "v7" or current["method"] != "hmac_sha256":
+                raise ValueError("Regenerate this file using the 11-token v7 HMAC scheme")
             if metadata is not None and metadata != current:
                 raise ValueError("Mixed token metadata")
             metadata = current

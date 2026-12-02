@@ -134,11 +134,11 @@ random.seed(seed)
 
 
 first_names = []
-with open("first_names.csv", "r") as names:
+with open("first_names.csv", "r", encoding="utf-8-sig") as names:
     for line in names:
         first_names.append(line.strip().split(","))
 last_names = []
-with open("last_names.csv", "r") as names:
+with open("last_names.csv", "r", encoding="utf-8-sig") as names:
     for line in names:
         last_names.append(line.strip().split(","))
 
@@ -184,7 +184,7 @@ for h in range(0, num_hospitals):
     hospital_records.append(records)
 
 # Ground Truth
-with open("ground_truth.csv", "w") as file:
+with open("ground_truth.csv", "w", encoding="utf-8") as file:
     text = ""
     for i in range(0, len(hospital_records)):
         for j in range(0, len(hospital_records[i])):
@@ -194,10 +194,16 @@ with open("ground_truth.csv", "w") as file:
     file.write(text)
 
 # Randomise Data
-date_formats = ["%d/%m/%y", "%d/%m/%Y", "%d-%m-%y", "%d-%m-%Y", "%e/%m/%Y", "%e-%m-%Y"]
+# date_formats = ["%d/%m/%y", "%d/%m/%Y", "%d-%m-%y", "%d-%m-%Y", "%e/%m/%Y", "%e-%m-%Y"]
+date_formats = [
+    "%d/%m/%Y",
+    "%d-%m-%Y",
+    "%Y-%m-%d",
+]
+
 # TODO randomise more (add mistakes)
 for i in range(0, len(hospital_records)):
-    with open("hospital" + str(i + 1) + ".csv", "w") as file:
+    with open("hospital" + str(i + 1) + ".csv", "w", encoding="utf-8") as file:
         file.write("patient_id, first_name, last_name, middle_name, email, dob, sex, postcode, phone, medicare, private_healthcare, visit_date, admission_date, discharge_date, diagnosis, treatment, note, hospital_phone\n")
         date_format = random.choice(date_formats)
         for j in range(0, len(hospital_records[i])):

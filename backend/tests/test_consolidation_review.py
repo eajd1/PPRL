@@ -170,9 +170,9 @@ def test_invalid_or_incomplete_resolutions_are_rejected(tmp_path, decisions):
 def test_no_conflict_runs_automatically_and_token_order_stays_fixed(tmp_path):
     summary = pipeline.process_file(source_file(tmp_path, False), tmp_path/'output', key=b'x'*32)
     assert summary['status'] == 'success'
-    assert combining.COMBINATIONS[7] == ('last_dob_postcode', ('last_name','dob_iso','postcode'))
-    assert combining.COMBINATIONS[8] == ('first_dob_postcode', ('first_name','dob_iso','postcode'))
-    assert len(combining.COMBINATIONS) == 14
+    assert combining.COMBINATIONS[8] == ('postcode_dob_first', ('postcode','dob_iso','first_name'))
+    assert combining.COMBINATIONS[9] == ('postcode_dob_last', ('postcode','dob_iso','last_name'))
+    assert len(combining.COMBINATIONS) == 11
 
 
 @pytest.fixture

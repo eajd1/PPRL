@@ -34,20 +34,17 @@ REQUIRED_FIELDS = {
 
 # Each tuple is (output column, ordered input fields/transformations).
 COMBINATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ('medicare_dob', ('fake_medicare_id', 'dob_iso')),
-    ('private_dob', ('private_healthcare', 'dob_iso')),
-    ('medicare_last_first_initial', ('fake_medicare_id', 'last_name', 'first_initial')),
-    ('private_last_first_initial', ('private_healthcare', 'last_name', 'first_initial')),
-    ('first_last_dob', ('first_name', 'last_name', 'dob_iso')),
-    ('first_initial_last_dob_postcode', ('first_initial', 'last_name', 'dob_iso', 'postcode')),
-    ('first_last_initial_dob_postcode', ('first_name', 'last_initial', 'dob_iso', 'postcode')),
-    ('last_dob_postcode', ('last_name', 'dob_iso', 'postcode')),
-    ('first_dob_postcode', ('first_name', 'dob_iso', 'postcode')),
-    ('phone_dob', ('phone', 'dob_iso')),
-    ('email_dob', ('email', 'dob_iso')),
-    ('first_last_phone', ('first_name', 'last_name', 'phone')),
-    ('first_last_email', ('first_name', 'last_name', 'email')),
-    ('first_last_postcode', ('first_name', 'last_name', 'postcode')),
+    ("medicare_initials", ("fake_medicare_id", "first_initial", "last_initial")),
+    ("medicare", ("fake_medicare_id",)),
+    ("private_first_last", ("private_healthcare", "first_name", "last_name")),
+    ("private", ("private_healthcare",)),
+    ("initials_dob", ("first_initial", "last_initial", "dob_iso")),
+    ("first_last_postcode", ("first_name", "last_name", "postcode")),
+    ("phone", ("phone",)),
+    ("email", ("email",)),
+    ("postcode_dob_first", ("postcode", "dob_iso", "first_name")),
+    ("postcode_dob_last", ("postcode", "dob_iso", "last_name")),
+    ("first_last_dob", ("first_name", "last_name", "dob_iso")),
 )
 
 
@@ -68,7 +65,7 @@ def _format_date(value: str, output_format: str) -> str:
 
 
 def build_combination_strings(row: Mapping[str, str]) -> dict[str, str]:
-    """Build all 14 delimited combinations for one CSV row."""
+    """Build all 11 delimited combinations for one CSV row."""
     values = {field: (row.get(field) or "").strip() for field in REQUIRED_FIELDS}
     values.update(
         {

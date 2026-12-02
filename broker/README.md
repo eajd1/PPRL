@@ -1,3 +1,11 @@
+# Current matching scheme
+
+New submissions use **v7 / 11 tokens**, scoring version `grouped-23-v7-1`.
+Groups A/B/C/D contribute at most 8/5/5/5 points. Match threshold is 12 and review
+threshold is 6. Group B is not mandatory and v7 has no fallback path. See the
+[v7 guide](../docs/v7-token-upgrade.md) for tokens, rollout and verification.
+The endpoints and security configuration below are retained.
+
 # PostgreSQL broker and dashboard
 
 The broker receives individual protected JSON token records from hospital backends and matches each completed submission. It stores stable global patient IDs, hospital/local-ID mappings, token history, receipt times and review evidence. This release is for local synthetic-data demonstrations.
@@ -110,14 +118,14 @@ Content-Type: application/json
 {"hospitalID":"hospital1","patientID":"000123","token":"<64-character HMAC token>"}
 ```
 
-All existing 14 token positions are preserved, including blanks as `"token":""`.
+All 11 token positions are transmitted, including blanks as `"token":""`.
 Patient IDs remain strings, including leading zeroes. No token values are rehashed.
 The service credential and mTLS certificate must identify the same hospital as
 `hospitalID`. The shared HMAC key never leaves the hospital.
 
 `Idempotency-Key`, `X-Submission-Digest`, `X-Original-Filename`, `X-Token-Version`,
-`X-Key-ID`, `X-Method`, `X-Record-Index` (zero-based), `X-Token-Index` (1 through 14) and
-`X-Token-Count` carry batch identity and metadata. Expected count is patients multiplied by 14.
+`X-Key-ID`, `X-Method`, `X-Record-Index` (zero-based), `X-Token-Index` (1 through 11) and
+`X-Token-Count` carry batch identity and metadata. Expected count is patients multiplied by 11.
 Each acknowledgement includes the existing submission ID plus received/expected
 record counts. Filenames should contain no patient information.
 
@@ -136,102 +144,6 @@ previously stored records are acknowledged without duplication.
 The `0002_record_transport` migration adds only transport staging tables and keeps
 existing submissions, patient IDs, matching history and database data intact.
 
-## Verification
-
-All 54 tests passed inside Docker against a disposable PostgreSQL database,
-including partial-transfer persistence across restarts, unchanged token replay,
-metadata conflicts, invalid hospital identities, numeric patient-ID rejection,
-blank-token preservation, digest verification and matching only when complete.
-The test database was removed afterward.
-
-A live hospital upload delivered 50 individual JSON requests over mTLS for two
-patients, completed PostgreSQL matching and returned global patient IDs. Retrying
-reused the same submission. The original React dashboard and administrator-token
-API passed their live checks. Dashboard and hospital frontend source are unchanged.
-
-## What changed
-
-| Area | Changes |
-|---|---|
-| `backend/src/broker` | FastAPI API, hospital/admin authentication, strict CSV validation, PostgreSQL persistence, queued processing, weighted scoring and patient grouping |
-| `backend/migrations` | Versioned Alembic migration with a frozen SQL schema |
-| `backend/Broker.Dockerfile` | Builds the React dashboard and runs it with the Python broker; no Node runtime, hospital data or HMAC configuration |
-| `broker-dashboard` | React/TypeScript/Vite dashboard using official shadcn/ui components, with patient details, version history, submissions and read-only reviews |
-| `backend/src/hospital/broker_client.py` | Server-to-server token submission, scoped result retrieval and persisted delivery state |
-| `backend/app/main.py` | Submission/result routes and delivery status in saved jobs |
-| `frontend` | Send/retry controls, paginated broker results and updated privacy copy |
-| Hospital token pipeline | Incomplete combinations are blank; scheme defaults to `v3`; original 20 rules are unchanged, with five private-healthcare rules appended as tokens 21ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“25 |
-| Dependencies | Hospital and broker share FastAPI/multipart versions; hospital adds HTTPX; broker adds SQLAlchemy, psycopg and Alembic. Corrected the unavailable dotenv pin to the tested version. |
-| `compose.yaml` | Separate broker and PostgreSQL 17 services, health checks and a persistent database volume |
-
-## V4 combinations and scoring
-
-The new CSV has 19 columns: `site_id,local_patient_id,token_version,key_id,method,token1,...,token14`.
-Metadata is retained. DOB is normalized to YYYY-MM-DD, initials are the first character of cleaned names,
-and fields are delimited before HMAC-SHA-256. All required fields must be nonblank and valid after cleaning.
-Middle name and sex are no longer required by any token; their CSV columns may be omitted.
-
-| Token | Ordered fields | Group | Weight |
-|---|---|---|---:|
-| 1 | Medicare ID, DOB | A | 8 |
-| 2 | Private ID, DOB | A | 8 |
-| 3 | Medicare ID, last name, first initial | A | 6 |
-| 4 | Private ID, last name, first initial | A | 6 |
-| 5 | First name, last name, DOB | B | 5 |
-| 6 | First initial, last name, DOB, postcode | B | 3 |
-| 7 | First name, last initial, DOB, postcode | B | 3 |
-| 8 | Last name, DOB, postcode | B | 3 |
-| 9 | First name, DOB, postcode | B | 3 |
-| 10 | Phone, DOB | C | 5 |
-| 11 | Email, DOB | D | 5 |
-| 12 | First name, last name, phone | C | 4 |
-| 13 | First name, last name, email | D | 4 |
-| 14 | First name, last name, postcode | E | 1 |
-
-Use the strongest agreeing token in each group. Caps A/B/C/D/E are 8/5/5/5/1; maximum 24.
-Score 0ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ5 is below threshold, 6ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ11 is review, and 12ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ24 is a pair match requiring two or more groups.
-A single healthcare-ID group can never automatically link a pair. Scores are provisional evidence totals,
-not probabilities. Family Medicare/policy IDs and household phone numbers can be shared. Insurer issuer
-names are not available in this dataset; issuer-qualified private IDs require a future scheme change.
-
-One plausible global patient, a match against every member and no second local ID from the same hospital
-are still required. There are no automatic merges or manual approval actions.
-
-## Upgrade from v3
-
-Preserve all secrets, certificates, database volumes and existing global IDs. Change only
-`PPRL_TOKEN_VERSION=v4` in the hospital `.env`, then rebuild with `docker compose up --build -d`.
-The broker accepts v4 for new submissions. Regenerate combinations and tokens by processing the original
-hospital CSV again; never rename old headers or relabel old hashes as v4. Existing downloaded v3 files
-cannot be resubmitted as v4. The generator rejects the wrong combination order and a stale version setting.
-
-The token positions and hash inputs changed. V3 and v4 never compare. Historical snapshots and assessments
-remain unchanged, and previously accepted durable v3 queues retain the frozen legacy scorer. Incomplete
-v3 record transfers must be regenerated as a new v4 submission. Scoring version is `grouped-24-v4-1`.
-No schema migration is required because token arrays and indexed positions already have flexible storage.
-
-An update to a record in an established multi-hospital v3 group retains its global ID but is held for review
-if its v4 evidence cannot support the old v3 peers; its last consistent matching version stays active.
-This inspection-only release cannot approve those group-wide upgrades automatically. For v4 evaluation,
-use fresh databases as documented below; do not delete or silently reinterpret existing memberships.
-
-## Evaluation
-
-Use two empty disposable PostgreSQL databases named `pprl_eval*`:
-
-```powershell
-$env:PPRL_TOKEN_VERSION="v4"
-$env:PPRL_KEY_ID="evaluation-only"
-python backend/scripts/evaluate_token_schemes.py --v3-url "postgresql+psycopg://USER:PASSWORD@localhost:PORT/pprl_eval_v3" --v4-url "postgresql+psycopg://USER:PASSWORD@localhost:PORT/pprl_eval_v4" --output ./evaluation.json
-```
-
-The evaluator refuses non-evaluation or nonempty databases. It verifies the repository ground truth and
-compares v3/v4 pairwise precision, recall, F1, false positives, false negatives and review rate. Three fixed
-independent seeds stress shared family identifiers, DOB and household contact details. Cohorts use separate
-key labels to prevent cross-cohort candidate matches. Thresholds are fixed, without tuning on these seeds.
-The v3 baseline uses frozen old combinations/scoring at the durable queue boundary; v4 exercises current
-CSV ingestion and the same worker. Live HTTPS/mTLS and JSON record delivery are tested separately.
-These are synthetic checks, not proof of clinical effectiveness.
 
 ## APIs and isolation
 
@@ -271,42 +183,6 @@ docker compose exec -T postgres pg_restore -U pprl -d pprl_restore --no-owner /t
 
 Backups contain sensitive linkage information. Keep them out of Git and retain access controls.
 
-## Verification
-
-Install the hospital and broker requirements plus pytest into a Python 3.12 virtual environment. Run from the project root:
-
-```powershell
-$env:PYTHONPATH = "$PWD/backend"
-$env:BROKER_TEST_DATABASE_URL = "postgresql+psycopg://USER:PASSWORD@localhost:5432/pprl_test"
-python -m pytest backend/tests backend/src/hospital/test_token_generator.py -q
-```
-
-The integration fixture requires a disposable database whose name starts with `pprl_test`. It migrates and clears that database between tests. Without a test database URL, integration tests are explicitly skipped. Never point it at a retained database.
-
-Dashboard build:
-
-```powershell
-cd broker-dashboard
-npm ci
-npm run build
-```
-
-Browser tests use an installed Chrome and running local services. Set `BROKER_UI_URL` and `HOSPITAL_UI_URL` (defaults are temporary test ports 18081/18080), use an empty broker database, and run `npx playwright test` from `broker-dashboard`. The credential is read from `BROKER_UI_TOKEN` or the local `.env.admin`. Tests upload synthetic data, send tokens, inspect patient history/reviews, verify filtering, mobile layout and credential loss on reload.
-
-For synthetic evaluation against records already in the broker database, set `BROKER_EVAL_DATABASE_URL` to that existing database and run `python backend/scripts/evaluate_demo.py`. The evaluator verifies positional row counts, consistent identity mappings, per-hospital uniqueness and the supplied generator's modulo mapping, then reads broker memberships in a read-only transaction and scores them against the ground truth. It does not submit records or run migrations. Reports go under `backend/runtime/evaluation`.
-
-The supplied dataset evaluation produced 182 hospital patient records, 27 pending reviews, 11 true-positive pairs, zero false-positive pairs and 91 false-negative pairs: **100% precision on 11 predicted pairs and 10.78% recall**. The review rate was **14.84%**. This small synthetic result demonstrates conservative behaviour, not validated clinical performance. Thresholds were left unchanged.
-
-
-## Historical pre-v4 verification
-
-- 33 Python tests passed under Python 3.12 with the pinned application requirements, using an isolated PostgreSQL 18 cluster available on the development machine.
-- 2 headless Chrome tests passed against live hospital and broker services, including three hospital uploads and submissions, dashboard evidence inspection, reload sign-out, filtering and mobile layout.
-- Production TypeScript/Vite build passed; rendered desktop and mobile screens were inspected.
-- Alembic schema matched the application models; PostgreSQL dump/restore preserved all table counts.
-- Docker Compose configuration passed validation. Docker Desktop could not start its engine, so container image builds, PostgreSQL 17 execution and Docker volume recreation remain unverified on this machine.
-
-The Docker deployment explicitly selects PostgreSQL 17. Re-run the integration suite against PostgreSQL 17 and the Compose smoke workflow when Docker is available. The local PostgreSQL 18 tests are not a substitute for that final deployment check.
 
 ## Pair results CSV exports
 
