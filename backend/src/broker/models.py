@@ -140,3 +140,19 @@ class AuditEvent(Base):
     event = Column(String(80), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=now)
     details = Column(JSONB, nullable=False, default=dict)
+
+
+class InformationRequest(Base):
+    __tablename__ = "information_requests"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    requester_site = Column(ForeignKey("hospitals.id"), nullable=False, index=True)
+    requester_patient_id = Column(String(200), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+
+
+class InformationRecipient(Base):
+    __tablename__ = "information_recipients"
+    request_id = Column(ForeignKey("information_requests.id"), primary_key=True)
+    site_id = Column(ForeignKey("hospitals.id"), primary_key=True)
+    local_patient_id = Column(String(200), nullable=False)
+    responded_at = Column(DateTime(timezone=True))

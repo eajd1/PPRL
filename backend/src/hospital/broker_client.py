@@ -181,3 +181,19 @@ def results(state_path: Path, site, offset=0, limit=20):
             return {**payload, "delivery": delivery}
         except (httpx.HTTPError, ValueError, KeyError):
             raise HTTPException(503, "Broker unavailable. Saved delivery details are retained; try refreshing again.") from None
+
+
+def information_request(site, method, suffix, body=None):
+    url, headers = configuration(site)
+    try:
+        with httpx.Client(timeout=15, trust_env=False, verify=tls_context(site)) as client:
+            response = client.request(method, f"{url}/api/v1/information-requests{suffix}", headers=headers, json=body)
+        if response.is_error:
+            try:
+                detail = response.json().get("detail", "Broker request failed")
+            except ValueError:
+                detail = "Broker request failed"
+            raise HTTPException(response.status_code, detail if isinstance(detail, str) else "Broker request failed")
+        return response.json()
+    except (httpx.HTTPError, ValueError, OSError):
+        raise HTTPException(503, "Broker unavailable; please try again") from None

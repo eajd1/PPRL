@@ -437,3 +437,31 @@ def test_json_transfer_digest_is_checked_before_matching(database, client):
         assert response.status_code == 422
         assert response.json()["submission"]["status"] == "rejected"
         assert not process_next(client.app.state.sessions)
+
+
+def test_information_requests_are_routed_and_scoped(client):
+    for site, pid in [("1", "one"), ("2", "two"), ("3", "three")]:
+        submit(client, [row(site, pid)], site)
+        process(client)
+    headers = lambda site: {"Authorization": f"Bearer hospital-{site}"}
+    url = "/api/v1/information-requests"
+    assert client.post(url, headers=headers("1"), json={"patient_id": "two"}).status_code == 404
+    created = client.post(url, headers=headers("1"), json={"patient_id": "one"})
+    assert created.status_code == 201 and created.json()["recipient_count"] == 2
+    rid = created.json()["id"]
+    for site, pid in [("2", "two"), ("3", "three")]:
+        inbox = client.get(url, headers=headers(site)).json()["incoming"]
+        assert len(inbox) == 1 and inbox[0]["patient_id"] == pid
+    envelope = {"algorithm": "RSA-OAEP-256+A256GCM", "encrypted_key": "a", "nonce": "b", "ciphertext": "c"}
+    assert client.post(f"{url}/{rid}/response", headers=headers("1"), json=envelope).status_code == 404
+    assert client.post(f"{url}/{rid}/response", headers=headers("2"), json=envelope).json()["status"] == "pending"
+    assert client.post(f"{url}/{rid}/response", headers=headers("2"), json={**envelope, "ciphertext": "changed"}).status_code == 409
+    assert client.get(url, headers=headers("3")).json()["deliveries"] == []
+    deliveries = client.get(url, headers=headers("1")).json()["deliveries"]
+    assert deliveries == [{"request_id": rid, "site_id": "2", "patient_id": "one", **envelope}]
+    assert client.post(f"{url}/{rid}/ack/2", headers=headers("3")).status_code == 404
+    assert client.post(f"{url}/{rid}/ack/2", headers=headers("1")).status_code == 200
+    assert client.get(url, headers=headers("1")).json()["deliveries"] == []
+    outgoing = client.get(url, headers=headers("1")).json()["outgoing"][0]["recipients"]
+    assert [(r["site_id"], r["status"]) for r in outgoing] == [("2", "received"), ("3", "waiting")]
+    assert client.get(url, headers=headers("2")).json()["incoming"] == []

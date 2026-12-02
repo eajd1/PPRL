@@ -5,6 +5,8 @@ import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from datetime import datetime, timezone
+from pydantic import BaseModel, ConfigDict, Field
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -15,7 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from .auth import administrator, hospital_identity
 from .config import Settings
 from .models import (Assessment, AuditEvent, GlobalPatient, Hospital, HospitalRecord,
-                     Membership, RecordVersion, ReviewCase, Submission)
+                     Membership, RecordVersion, ReviewCase, Submission, InformationRequest, InformationRecipient)
 from .storage import connect
 from .validation import ValidationError, validate_csv
 from .worker import run_worker
@@ -41,6 +43,19 @@ def page(db, query, offset, limit, serializer):
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
     return {"items": [serializer(x) for x in db.scalars(query.offset(offset).limit(limit))],
             "total": total, "offset": offset, "limit": limit}
+
+
+class InformationSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    patient_id: str = Field(min_length=1, max_length=200)
+
+
+class InformationNote(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    algorithm: str = Field(pattern=r"^RSA-OAEP-256\+A256GCM$")
+    encrypted_key: str = Field(min_length=1, max_length=1024)
+    nonce: str = Field(min_length=1, max_length=64)
+    ciphertext: str = Field(min_length=1, max_length=20000)
 
 
 def create_app(settings=None, start_worker=True):
@@ -69,6 +84,9 @@ def create_app(settings=None, start_worker=True):
 
     app = FastAPI(title="PPRL Broker", version="1.0.0", lifespan=lifespan)
     app.state.settings, app.state.sessions = settings, sessions
+    # Volatile relay only: the sending hospital retains the durable copy until ack.
+    pending_notes = {}
+    pending_lock = threading.RLock()
 
     @app.middleware("http")
     async def headers(request, call_next):
@@ -165,6 +183,75 @@ def create_app(settings=None, start_worker=True):
         with sessions() as db:
             s = owned(db, sid, site)
             return {"status": s.status, "items": s.results[offset:offset + limit], "total": len(s.results), "offset": offset, "limit": limit}
+
+    @app.post("/api/v1/information-requests", status_code=201)
+    def create_information_request(body: InformationSearch, site: str = Depends(hospital_identity)):
+        with sessions.begin() as db:
+            patient_id = db.scalar(select(Membership.patient_id).join(HospitalRecord, Membership.record_id == HospitalRecord.id)
+                                   .where(HospitalRecord.site_id == site, HospitalRecord.local_patient_id == body.patient_id))
+            if patient_id is None:
+                raise HTTPException(404, "No linked patient record found for this hospital")
+            matches = list(db.scalars(select(HospitalRecord).join(Membership, Membership.record_id == HospitalRecord.id)
+                                      .where(Membership.patient_id == patient_id, HospitalRecord.site_id != site)))
+            request = InformationRequest(requester_site=site, requester_patient_id=body.patient_id)
+            db.add(request)
+            db.flush()
+            for record in matches:
+                db.add(InformationRecipient(request_id=request.id, site_id=record.site_id, local_patient_id=record.local_patient_id))
+            return {"id": request.id, "recipient_count": len(matches)}
+
+    @app.get("/api/v1/information-requests")
+    def information_requests(site: str = Depends(hospital_identity)):
+        with sessions() as db:
+            outgoing = []
+            for req in db.scalars(select(InformationRequest).where(InformationRequest.requester_site == site).order_by(InformationRequest.created_at.desc()).limit(200)):
+                recipients = list(db.scalars(select(InformationRecipient).where(InformationRecipient.request_id == req.id).order_by(InformationRecipient.site_id)))
+                outgoing.append({"id": req.id, "patient_id": req.requester_patient_id, "created_at": req.created_at,
+                                 "recipients": [{"site_id": r.site_id, "status": "received" if r.responded_at else "waiting"} for r in recipients]})
+            incoming = db.execute(select(InformationRecipient, InformationRequest).join(InformationRequest, InformationRequest.id == InformationRecipient.request_id)
+                                  .where(InformationRecipient.site_id == site, InformationRecipient.responded_at.is_(None))
+                                  .order_by(InformationRequest.created_at.desc()).limit(200)).all()
+            with pending_lock:
+                deliveries = [{"request_id": str(req.id), "site_id": r.site_id, "patient_id": req.requester_patient_id,
+                               **pending_notes[(str(req.id), r.site_id)]}
+                              for req in db.scalars(select(InformationRequest).where(InformationRequest.requester_site == site))
+                              for r in db.scalars(select(InformationRecipient).where(InformationRecipient.request_id == req.id))
+                              if (str(req.id), r.site_id) in pending_notes]
+            return {"outgoing": outgoing, "deliveries": deliveries, "incoming": [{"id": r.request_id, "patient_id": r.local_patient_id,
+                    "requester_site": req.requester_site, "created_at": req.created_at} for r, req in incoming]}
+
+    @app.post("/api/v1/information-requests/{request_id}/response")
+    def respond_information_request(request_id: uuid.UUID, body: InformationNote, site: str = Depends(hospital_identity)):
+        with sessions.begin() as db:
+            recipient = db.scalar(select(InformationRecipient).where(InformationRecipient.request_id == request_id,
+                                    InformationRecipient.site_id == site).with_for_update())
+            if recipient is None:
+                raise HTTPException(404, "Request not found")
+            if recipient.responded_at:
+                return {"status": "received"}
+            with pending_lock:
+                key = (str(request_id), site)
+                envelope = body.model_dump()
+                if key in pending_notes and pending_notes[key] != envelope:
+                    raise HTTPException(409, "A response is already pending")
+                pending_notes[key] = envelope
+            return {"status": "pending"}
+
+    @app.post("/api/v1/information-requests/{request_id}/ack/{responding_site}")
+    def acknowledge_information(request_id: uuid.UUID, responding_site: str, site: str = Depends(hospital_identity)):
+        with sessions.begin() as db:
+            req = db.get(InformationRequest, request_id)
+            recipient = db.scalar(select(InformationRecipient).where(InformationRecipient.request_id == request_id,
+                                   InformationRecipient.site_id == responding_site).with_for_update())
+            if req is None or req.requester_site != site or recipient is None:
+                raise HTTPException(404, "Request not found")
+            with pending_lock:
+                key = (str(request_id), responding_site)
+                if not recipient.responded_at and key not in pending_notes:
+                    raise HTTPException(409, "Response is not available")
+                recipient.responded_at = recipient.responded_at or datetime.now(timezone.utc)
+                pending_notes.pop(key, None)
+            return {"status": "received"}
 
     admin = [Depends(administrator)]
 
