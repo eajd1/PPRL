@@ -35,6 +35,11 @@ class InformationLocalTests(unittest.TestCase):
                 envelope = information_crypto.encrypt_note("private note", request_id, "2", "1")
                 delivery = {"request_id": request_id, "site_id": "2", "patient_id": "local", **envelope}
                 self.assertEqual(information_crypto.decrypt_note(envelope, request_id, "2", "1"), "private note")
+                large_note = "clinical observation\n" * 1000
+                large_envelope = information_crypto.encrypt_note(large_note, request_id, "2", "1")
+                self.assertEqual(information_crypto.decrypt_note(large_envelope, request_id, "2", "1"), large_note)
+                with self.assertRaises(ValueError):
+                    information_crypto.decrypt_note(large_envelope, str(uuid.uuid4()), "2", "1")
                 tampered = {**envelope, "ciphertext": envelope["ciphertext"][:-2] + "AA"}
                 with self.assertRaises(ValueError):
                     information_crypto.decrypt_note(tampered, request_id, "2", "1")

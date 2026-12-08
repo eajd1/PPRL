@@ -12,9 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import (Column, DateTime, ForeignKey, Integer, JSON, String,
-                        Text, UniqueConstraint, create_engine, event, select, text)
+                        Text, UniqueConstraint, create_engine, event, func, select, text)
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.orm import declarative_base, defer, sessionmaker
 
 from .cleaning import LINKAGE_COLUMNS
 
@@ -97,6 +97,21 @@ class PatientVersion(Base):
     review_choices = Column(JSON, nullable=False, default=dict)
     confirmed_at = Column(DateTime(timezone=True))
     __table_args__ = (UniqueConstraint("patient_id", "upload_id"),)
+
+
+class InformationResponse(Base):
+    __tablename__ = "information_responses"
+    id = Column(String(32), primary_key=True, default=identifier)
+    hospital_id = Column(String(120), nullable=False, index=True)
+    direction = Column(String(12), nullable=False)
+    request_id = Column(String(36), nullable=False)
+    peer_site = Column(String(120), nullable=False)
+    local_patient_id = Column(String(200), nullable=False)
+    recorded_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    status = Column(String(30), nullable=False)
+    selection_digest = Column(String(64))
+    payload = Column(JSON, nullable=False)
+    __table_args__ = (UniqueConstraint("hospital_id", "direction", "request_id", "peer_site"),)
 
 
 def read_rows(path):
@@ -265,8 +280,58 @@ class HospitalStore:
             upload.completed_at = upload.completed_at or now()
             return {"status": "stored", "patients": upload.patient_count, "visit_rows": upload.accepted_rows}
 
-    def get_patient(self, hospital_id, local_patient_id):
-        """Internal lookup for a future authorized exchange; not an HTTP endpoint."""
+    def save_information_response(self, site, direction, request_id, peer, patient_id, payload, status, selection_digest=None, recorded_at=None):
+        if self.hospital_id and str(site) != self.hospital_id:
+            raise ValueError("This database belongs to a different hospital")
+        with self.transaction() as db:
+            record = db.scalar(select(InformationResponse).where(InformationResponse.hospital_id == str(site),
+                InformationResponse.direction == direction, InformationResponse.request_id == str(request_id),
+                InformationResponse.peer_site == str(peer)))
+            if record is None:
+                record = InformationResponse(hospital_id=str(site), direction=direction, request_id=str(request_id),
+                    peer_site=str(peer), local_patient_id=str(patient_id), payload=payload, status=status,
+                    selection_digest=selection_digest, recorded_at=recorded_at or now())
+                db.add(record)
+            elif record.payload != payload or record.local_patient_id != str(patient_id):
+                raise ValueError("A different information response is already saved")
+            elif record.status != "received":
+                record.status = status
+            db.flush()
+            return record.id
+
+    def information_response_status(self, site, request_id, status):
+        if self.hospital_id and str(site) != self.hospital_id:
+            raise ValueError("This database belongs to a different hospital")
+        with self.transaction() as db:
+            for record in db.scalars(select(InformationResponse).where(InformationResponse.hospital_id == str(site),
+                    InformationResponse.direction == "sent", InformationResponse.request_id == str(request_id))):
+                if record.status != "received":
+                    record.status = status
+
+    def information_history(self, site, direction, *, offset=0, limit=10, record_id=None, request_id=None):
+        if self.hospital_id and str(site) != self.hospital_id:
+            raise ValueError("This database belongs to a different hospital")
+        query = select(InformationResponse).where(InformationResponse.hospital_id == str(site),
+                                                 InformationResponse.direction == direction)
+        if record_id:
+            query = query.where(InformationResponse.id == record_id)
+        if request_id:
+            query = query.where(InformationResponse.request_id == str(request_id))
+        if not record_id and not request_id:
+            query = query.options(defer(InformationResponse.payload))
+        with self.transaction() as db:
+            total = db.scalar(select(func.count()).select_from(query.subquery()))
+            records = db.scalars(query.order_by(InformationResponse.recorded_at.desc(), InformationResponse.id)
+                                 .offset(offset).limit(limit))
+            return {"total": total, "offset": offset, "limit": limit, "items": [
+                {"id": row.id, "request_id": row.request_id, "peer_site": row.peer_site,
+                 "local_patient_id": row.local_patient_id, "recorded_at": row.recorded_at,
+                 "status": row.status, "direction": row.direction,
+                 **({"payload": row.payload, "selection_digest": row.selection_digest} if record_id or request_id else {})}
+                for row in records]}
+
+    def get_patient(self, hospital_id, local_patient_id, *, offset=0, limit=None, include_visit_ids=False):
+        """Read one hospital's confirmed details and cleaned visit observations."""
         site = str(hospital_id)
         if self.hospital_id and site != self.hospital_id:
             raise ValueError("This database belongs to a different hospital")
@@ -276,9 +341,19 @@ class HospitalStore:
             if patient is None:
                 return None
             version = db.get(PatientVersion, patient.current_version_id) if patient.current_version_id else None
+            total = db.scalar(select(func.count()).select_from(Visit).where(Visit.patient_id == patient.id))
+            visits = select(Visit).where(Visit.patient_id == patient.id).order_by(Visit.id).offset(offset)
+            if limit is not None:
+                visits = visits.limit(limit)
+            observations = list(db.scalars(visits))
+            revision = hashlib.sha256(f"{patient.id}|{patient.current_version_id}|{total}".encode()).hexdigest()
             return {"hospital_id": site, "local_patient_id": patient.local_patient_id,
+                    "revision": revision,
+                    **({"visit_ids": [v.id for v in observations]} if include_visit_ids else {}),
                     "details": version.confirmed_details if version else None,
-                    "visits": [v.data for v in db.scalars(select(Visit).where(Visit.patient_id == patient.id).order_by(Visit.id))]}
+                    "details_status": "confirmed" if version else "awaiting_review",
+                    "visit_total": total, "offset": offset,
+                    "visits": [v.data for v in observations]}
 
 
 def configured_store():

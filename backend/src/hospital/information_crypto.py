@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 
 ALGORITHM = "RSA-OAEP-256+A256GCM"
+MAX_RESPONSE_BYTES = 128 * 1024
 
 
 def _b64(value: bytes) -> str:
@@ -44,6 +45,8 @@ def _aad(request_id: str, sender_site: str, requester_site: str) -> bytes:
 
 
 def encrypt_note(note: str, request_id: str, sender_site: str, requester_site: str) -> dict:
+    if len(note.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        raise ValueError("Selected information exceeds the response size limit")
     root = Path(os.environ.get("PPRL_TLS_DIR", "/run/hospital-tls"))
     public_path = root / f"hospital{_site(sender_site)}" / "peers" / f"hospital{_site(requester_site)}.pub"
     public_key = serialization.load_pem_public_key(public_path.read_bytes())
@@ -71,10 +74,10 @@ def decrypt_note(envelope: dict, request_id: str, sender_site: str, requester_si
         mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
     try:
         plaintext = AESGCM(content_key).decrypt(_unb64(envelope.get("nonce"), 12),
-            _unb64(envelope.get("ciphertext"), 11000), _aad(request_id, sender_site, requester_site))
+            _unb64(envelope.get("ciphertext"), MAX_RESPONSE_BYTES + 16), _aad(request_id, sender_site, requester_site))
     except InvalidTag:
         raise ValueError("Encrypted note authentication failed") from None
     note = plaintext.decode("utf-8")
-    if not note or len(note) > 10000:
+    if not note or len(note.encode("utf-8")) > MAX_RESPONSE_BYTES:
         raise ValueError("Decrypted note is invalid")
     return note

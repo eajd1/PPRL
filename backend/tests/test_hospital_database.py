@@ -12,6 +12,11 @@ from src.hospital.database import (HospitalStore, HospitalStorageError, Patient,
                                    PatientVersion, Upload, UploadVisit, Visit)
 
 
+@pytest.fixture(autouse=True)
+def test_token_label(monkeypatch):
+    monkeypatch.setattr(pipeline.tokens, "TOKEN_KEY_ID", "local-test-key")
+
+
 def csv_bytes(rows):
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=list(rows[0]))
@@ -234,6 +239,83 @@ def test_configuration_keeps_existing_credentials(tmp_path):
     assert contents == [p.read_bytes() for p in paths]
 
 
+def test_local_lookup_returns_saved_details_without_broker(hospital_app, monkeypatch):
+    with TestClient(hospital_app.app) as client:
+        upload(client)
+        monkeypatch.setenv("HOSPITAL_ID", "2")
+        monkeypatch.setattr(hospital_app.broker_client, "information_request",
+                            lambda *a, **kw: pytest.fail("Local lookup must not contact the broker"))
+        response = client.post("/api/patients/lookup", json={"patient_id": "038"})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["hospital_id"] == "2"
+        assert result["details"]["first_name"] == "ram"
+        assert result["details"]["phone"] == "+61477855754"
+        assert result["visits"][0]["note"] == "Clinical note café"
+        assert result["details_status"] == "confirmed"
+        assert result["visit_total"] == 1
+        assert response.headers["cache-control"] == "no-store"
+        assert all(key not in str(result) for key in ["source_path", "source_sha256", "DATABASE_URL"])
+        assert client.post("/api/patients/lookup", json={"patient_id": "38"}).status_code == 404
+
+
+def test_local_lookup_cannot_select_another_hospital(hospital_app, monkeypatch, tmp_path):
+    with TestClient(hospital_app.app) as client:
+        upload(client)
+        store = hospital_app.app.state.hospital_store
+        path = source(tmp_path, rows(site="1", patient="other", name="Other"), directory="other")
+        uid = store.register_upload("b" * 32, "001", path)
+        pipeline.process_file(path, tmp_path / "other-output", key=b"x" * 32,
+                              hospital_store=store, upload_id=uid)
+        monkeypatch.setenv("HOSPITAL_ID", "2")
+        assert client.post("/api/patients/lookup", json={"patient_id": "other"}).status_code == 404
+        response = client.post("/api/patients/lookup", json={"patient_id": "other", "hospital_id": "1"})
+        assert response.status_code == 422
+        store.hospital_id = "1"
+        assert client.post("/api/patients/lookup", json={"patient_id": "other"}).status_code == 503
+
+
+def test_local_lookup_requires_hospital_identity_and_database(hospital_app, monkeypatch):
+    with TestClient(hospital_app.app) as client:
+        response = client.post("/api/patients/lookup", json={"patient_id": "038"})
+        assert response.status_code == 503
+        assert "HOSPITAL_ID" in response.json()["detail"]
+        monkeypatch.setenv("HOSPITAL_ID", "2")
+        store = hospital_app.app.state.hospital_store
+        hospital_app.app.state.hospital_store = None
+        try:
+            response = client.post("/api/patients/lookup", json={"patient_id": "038"})
+            assert response.status_code == 503
+            assert "not configured" in response.json()["detail"]
+        finally:
+            hospital_app.app.state.hospital_store = store
+        monkeypatch.setattr(store, "get_patient", lambda *a, **kw: (_ for _ in ()).throw(HospitalStorageError("private diagnostics")))
+        response = client.post("/api/patients/lookup", json={"patient_id": "038"})
+        assert response.status_code == 503
+        assert "private diagnostics" not in response.text
+
+
+def test_local_lookup_pages_visits_before_review(hospital_app, monkeypatch):
+    with TestClient(hospital_app.app) as client:
+        upload(client, conflict=True)
+        monkeypatch.setenv("HOSPITAL_ID", "2")
+        pages = [client.post("/api/patients/lookup", json={"patient_id": "038", "offset": i, "limit": 2}).json()
+                 for i in [0, 2]]
+        assert all(p["details"] is None and p["details_status"] == "awaiting_review" for p in pages)
+        assert all(p["visit_total"] == 4 and len(p["visits"]) == 2 for p in pages)
+        assert len({v["visit_date"] for p in pages for v in p["visits"]}) == 4
+
+
+@pytest.mark.parametrize("body", [
+    {"patient_id": " "}, {"patient_id": 38}, {"patient_id": "x" * 201},
+    {"patient_id": "038", "limit": 101}, {"patient_id": "038", "offset": -1},
+    {"patient_id": "038", "limit": True},
+])
+def test_local_lookup_validates_input(hospital_app, body):
+    with TestClient(hospital_app.app) as client:
+        assert client.post("/api/patients/lookup", json=body).status_code == 422
+
+
 def test_compose_keeps_broker_off_hospital_database_network():
     yaml = pytest.importorskip("yaml")
     project = Path(__file__).resolve().parents[2]
@@ -245,3 +327,50 @@ def test_compose_keeps_broker_off_hospital_database_network():
     assert not services["hospital-postgres"].get("ports")
     assert ".env.hospital-db" not in services["broker"]["env_file"]
     assert "pprl-hospital-db:/var/lib/postgresql/data" in services["hospital-postgres"]["volumes"]
+
+
+def test_request_preview_is_bound_to_recipient_and_db(hospital_app, monkeypatch):
+    with TestClient(hospital_app.app) as client:
+        upload(client)
+        monkeypatch.setenv('HOSPITAL_ID', '2')
+        rid = '11111111-1111-4111-8111-111111111111'
+        request = {'id': rid, 'direction': 'incoming', 'status': 'waiting', 'patient_id': '038', 'requester_site': '1'}
+        monkeypatch.setattr(hospital_app.broker_client, 'information_request', lambda *a, **k: request)
+        result = client.get(f'/api/information-requests/{rid}/preview').json()
+        assert result['details']['first_name'] == 'ram'
+        assert result['visits'][0]['fields']['diagnosis_code'] == 'D1'
+        assert not {'first_name', 'email', 'phone', 'fake_medicare_id'} & set(result['visits'][0]['fields'])
+        request['direction'] = 'outgoing'
+        assert client.get(f'/api/information-requests/{rid}/preview').status_code == 404
+        request.update(direction='incoming', status='received')
+        assert client.get(f'/api/information-requests/{rid}/preview').status_code == 409
+
+
+def test_selected_response_keeps_frozen_encrypted_retry(hospital_app, monkeypatch):
+    with TestClient(hospital_app.app) as client:
+        upload(client)
+        monkeypatch.setenv('HOSPITAL_ID', '2')
+        rid = '11111111-1111-4111-8111-111111111111'
+        request = {'id': rid, 'direction': 'incoming', 'status': 'waiting', 'patient_id': '038', 'requester_site': '1'}
+        monkeypatch.setattr(hospital_app.broker_client, 'information_request', lambda *a, **k: request)
+        preview = client.get(f'/api/information-requests/{rid}/preview').json()
+        encrypted = []
+        def encrypt(text, *args):
+            encrypted.append(text)
+            return {'algorithm': 'RSA-OAEP-256+A256GCM', 'encrypted_key': 'x', 'nonce': 'n', 'ciphertext': 'opaque'}
+        monkeypatch.setattr(hospital_app.information_crypto, 'encrypt_note', encrypt)
+        monkeypatch.setattr(hospital_app, 'retry_information_responses', lambda: None)
+        body = {'revision': preview['revision'], 'fields': [], 'visit_ids': [preview['visits'][0]['id']], 'note': ''}
+        url = f'/api/information-requests/{rid}/selected-response'
+        assert client.post(url, json={**body, 'patient_id': 'someone-else'}).status_code == 422
+        assert client.post(url, json={**body, 'revision': 'b'*64}).status_code == 409
+        assert client.post(url, json=body).status_code == 200
+        assert 'test@example.com' not in encrypted[0] and '1537425047' not in encrypted[0]
+        assert 'Clinical note' in encrypted[0]
+        assert client.post(url, json=body).status_code == 200
+        assert len(encrypted) == 1, 'Retry reuses the exact encrypted envelope'
+        assert client.post(url, json={**body, 'note': 'different'}).status_code == 409
+        path = hospital_app.information_file('outbox', rid, '2')
+        saved = path.read_text()
+        assert 'Clinical note' not in saved and 'test@example.com' not in saved
+        assert client.post(f'/api/information-requests/{rid}/decline').status_code == 409

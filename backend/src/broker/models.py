@@ -156,3 +156,4 @@ class InformationRecipient(Base):
     site_id = Column(ForeignKey("hospitals.id"), primary_key=True)
     local_patient_id = Column(String(200), nullable=False)
     responded_at = Column(DateTime(timezone=True))
+    declined_at = Column(DateTime(timezone=True))

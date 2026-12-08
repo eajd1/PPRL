@@ -89,9 +89,8 @@ Run the credential setup above before starting these hospital containers and
 rebuild the `pprl-backend` image from this source before recreating them.
 The existing encrypted information-request and retry flow is unchanged.
 
-The shared demo separates simulated hospitals by `hospital_id`; its combined
-backend mounts each hospital's TLS bundle separately. Real hospital nodes should
-use separate deployments and databases. Uploads are stored locally;
+The shared demo separates simulated hospitals by `hospital_id`; real hospital
+nodes should use separate deployments and databases. Uploads are stored locally;
 this change does not add clinical data sharing or a public patient-data API.
 Existing completed jobs are not imported automatically. Upload their original
 CSVs as new jobs to save them. Keep different synthetic test populations in
@@ -194,10 +193,115 @@ Run the unchanged read-only `backend/scripts/evaluate_demo.py` against that test
 broker after all hospital files have been submitted. It writes aggregate metrics
 and every cross-hospital pair to the evaluation CSV. It does not rerun linkage.
 
+## Search saved hospital records
+
+Set `HOSPITAL_ID=1` in the project-root `.env` for Hospital 1 (use the matching ID
+for another hospital). Separate hospital instances already set it through
+`LOCAL_HOSPITAL_ID`. The hospital ID comes from backend configuration, not the
+search form. Rebuild the backend and frontend after applying this update.
+
+Search a local patient ID under **Get information for a patient ID** to see the
+latest confirmed personal details and saved visit observations from the hospital
+database. IDs keep leading zeros: `038` and `38` are different IDs. Visit history
+is shown in pages of 20, with each visit expandable to show all saved fields.
+Patients awaiting local review show their saved observations without presenting
+proposed details as confirmed. Completed uploads made before database storage
+was enabled need uploading again to appear here.
+
+The local API is `POST /api/patients/lookup`, with JSON such as
+`{"patient_id":"038","offset":0,"limit":20}`. Responses are not cached.
+Search also checks broker links and displays whether the patient has not been
+submitted, is awaiting linkage, has no linked hospitals, or is linked to named
+hospitals. The latest request shows each hospital's waiting, received or declined
+status beneath the search result. Searching does not create another request.
+Use **Request information from linked hospitals** to send one; the Sent tab then
+opens and the result shows the waiting status. Requests for the same patient
+remain separate. Broker failures are displayed without hiding local details.
+
+Local searches work independently of broker availability. The separate
+**Request information from linked hospitals** button starts the existing broker
+request flow. Incoming requests open a local database review before staff select their response.
+
+Run `node tests/patient_lookup_dom.js` to check the search page behaviour.
+
 ## Patient information requests
 
-The broker stores linked identities in `patient_memberships` and `hospital_records`; a global match CSV is not required. After matching, a hospital can enter its own patient ID in **Get information for a patient ID**. The broker queues a request for each other linked hospital, using that hospital's own patient ID. Each hospital polls for requests while its workspace is open; a notification appears and staff can submit a separate note. The requester sees waiting and received statuses and the notes. Before transmission, the responding hospital encrypts each note with AES-256-GCM and wraps its one-time key with the requester's provisioned RSA-3072 public key using OAEP-SHA-256. The broker stores request metadata and response status in PostgreSQL and holds only the opaque encrypted envelope in memory during delivery; it has no hospital application-encryption private keys. The responding hospital keeps an encrypted retry envelope in `runtime/information/outbox` until the requesting hospital decrypts and saves the note in `runtime/information/received`, then acknowledges delivery. Existing credential bundles can be upgraded once with `python scripts/generate_information_encryption_keys.py`; fresh bundles receive these keys from `scripts/generate_certificates.py`. Keep both hospital backends running for automatic retries; the requesting workspace must poll to receive notes.
+Incoming, Sent requests and Received responses remain usable even when empty.
+They show ten records per page and an explicit empty message. Incoming has
+**Include completed requests and sent-response history** to show delivered and
+declined requests. Each request retains its own ID and time, including repeat
+requests for the same patient. Details open in a separate dialog.
 
-Set `HOSPITAL_ID` to the numeric identity of each hospital backend and configure its corresponding service credential and TLS certificate. The default combined demonstration backend has no hospital identity selected, so this feature requires `HOSPITAL_ID` even in that setup. For separate hospital instances, use the hospital deployment configuration with separate runtime storage and ports. Rebuild the services to apply the broker database migration.
+The responding hospital keeps the approved snapshot in its local
+`hospital.information_responses` table. Its status is queued or awaiting receipt
+until the requester acknowledges delivery. The requesting backend polls for
+responses in the background, decrypts them, and saves them to its own hospital
+database before acknowledging receipt. Received responses can be opened without
+the broker being available, and survive browser refreshes and backend restarts.
+An open sent-request dialog refreshes when a response arrives.
 
-This prototype has hospital-level broker authentication but no individual user authentication or authorization in the hospital workspace. Notes and patient identifiers are stored in the broker database. Do not use real patient information until appropriate access controls, audit, retention and data protection have been implemented.
+The new hospital history table is created when the rebuilt backend starts;
+no volume reset is needed. Existing received-response files are imported into
+that history on startup. Copies of older responses that are absent from both
+the original runtime and database cannot be reconstructed from an acknowledged
+broker request. Previously sent responses have no local sent snapshot unless
+one was saved by this version.
+
+Decryption, local storage and acknowledgement failures appear on the request
+page. Failed decryption is not treated as successful receipt, and the sender's
+encrypted retry remains available. Restore the matching original encryption-key
+bundle if a pending response cannot be decrypted; generating replacement keys
+will not decrypt responses encrypted for the original keys.
+
+Select **Review details** on an incoming request. The backend resolves the local
+patient from that request and loads the hospital database. Select the personal
+fields and clinical visits to share, with an optional note. Personal fields are
+not selected automatically. Clinical visit selections exclude the known linkage
+and identity columns; all included clinical fields are visible for review.
+Selections persist while paging visits. **Send selected details** checks the
+patient revision again; if the record changed, reopen the review. Each response
+captures the approved values at send time. **Cancel** closes the dialog and keeps
+the request pending. **Decline** asks for confirmation and tells the requester
+that this hospital declined. Separate requests are not combined or blocked.
+
+Responses are limited to 100 selected visits and 128 KiB of plaintext per
+response. Select fewer visits if the size limit is exceeded. Existing note-only
+responses remain readable. Retry files retain the exact encrypted envelope;
+retries do not silently switch to newer patient values.
+
+Each response is encrypted in the responding hospital backend with AES-256-GCM.
+Its one-time key is wrapped with the requester's provisioned RSA-3072 public key
+using OAEP-SHA-256. Request and hospital IDs are bound to the encrypted message.
+Hospital-to-broker connections use mutual TLS 1.3 and a separate service
+credential. The broker stores request metadata, patient-ID mappings and decision
+status; it relays opaque response envelopes in memory. It has no hospital
+application-encryption private keys. The sender retains its encrypted outbox
+until the requester decrypts, saves the response locally and acknowledges it.
+Both hospital backends must remain running for background delivery and retries.
+The browser only needs to be open to display progress.
+
+This protects transfer contents but does not make the prototype ready for real
+patient data. The local workspace uses HTTP and has no individual staff login
+or role checks. Patient databases and received response files contain plaintext
+on the hospital host. Protecting hospital hosts, storage and keys, adding staff
+access controls and auditing, and using HTTPS for hospital browsers remain
+necessary for a real deployment. The broker is trusted for sender routing;
+responses do not carry an independent hospital digital signature.
+
+Rebuild the broker to apply migration `0004_information_decisions` without a
+volume reset. For the separate-hospital setup:
+
+```powershell
+docker build -t pprl-backend -f backend/Dockerfile .
+docker build -t pprl-frontend -f frontend/Dockerfile .
+docker compose -p pprl -f compose.yaml -f compose.broker.yaml up -d --build broker
+foreach ($site in 1..3) {
+    docker compose --env-file ".env.local-hospital$site" -p "hospital$site" -f compose.local-hospitals.yaml up -d --force-recreate backend frontend
+    if ($LASTEXITCODE -ne 0) { break }
+}
+```
+
+The existing HMAC keys, service credentials, certificates and database settings
+are kept. Existing bundles can receive the application-encryption keys with
+`python scripts/generate_information_encryption_keys.py` if not already prepared.
+The request workflow does not change token definitions or matching rules.

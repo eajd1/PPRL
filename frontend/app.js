@@ -1,5 +1,11 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
+function showPageProblem() {
+  const message = $('informationError');
+  if (message) message.textContent = 'The page did not load completely. Refresh with Ctrl + F5. If this continues, check the browser Console for the first error.';
+}
+window.addEventListener('error', showPageProblem, true);
+window.addEventListener('unhandledrejection', showPageProblem);
 const state = { files: [], busy: false, online: false, job: null, preview: null, previewRequest: 0, review: null, reviewRequest: 0 };
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_FILES = 20;
@@ -469,59 +475,435 @@ async function informationPost(url, body) {
 }
 let informationBusy = false;
 const seenInformationRequests = new Set();
+const informationFolders = Object.fromEntries(['incoming', 'outgoing', 'received'].map(name => [name, {offset: 0, total: 0, items: [], loaded: false, error: ''}]));
+let informationFolder = 'incoming';
+let informationListRequest = 0;
+let responseReview = null;
+let responseReviewRequest = 0;
+let includeCompletedRequests = false;
+const informationPageSize = 10;
+for (const [folder, suffix] of [['incoming', 'Incoming'], ['outgoing', 'Outgoing'], ['received', 'Received']]) {
+  const button = $('information' + suffix + 'Tab');
+  if (button) button.addEventListener('click', () => setInformationFolder(folder));
+}
+if ($('informationIncludeCompleted')) $('informationIncludeCompleted').addEventListener('change', () => {
+  includeCompletedRequests = $('informationIncludeCompleted').checked; informationFolders.incoming.offset = 0; return refreshInformation();
+});
+$('informationPrevious').addEventListener('click', () => {
+  informationFolders[informationFolder].offset = Math.max(0, informationFolders[informationFolder].offset - informationPageSize); return refreshInformation();
+});
+$('informationNext').addEventListener('click', () => {
+  informationFolders[informationFolder].offset += informationPageSize; return refreshInformation();
+});
 $('informationDialogClose').addEventListener('click', () => $('informationDialog').close());
-$('informationDialogView').addEventListener('click', () => { $('informationDialog').close(); $('informationIncoming').scrollIntoView({behavior: 'smooth'}); });
+$('informationDialogView').addEventListener('click', () => {
+  $('informationDialog').close(); setInformationFolder('incoming'); $('informationIncomingPanel').scrollIntoView({behavior: 'smooth'});
+});
+
+let localPatient = null;
+let localPatientRequest = 0;
+let localLinkRequest = 0;
+const localVisitPageSize = 20;
+const patientFieldNames = {
+  first_name: 'First name', middle_name: 'Middle name', last_name: 'Last name',
+  date_of_birth: 'Date of birth', sex: 'Sex', postcode: 'Postcode', phone: 'Phone',
+  email: 'Email', fake_medicare_id: 'Synthetic Medicare ID', private_healthcare: 'Private healthcare ID'
+};
+function appendPatientDetail(container, field, value) {
+  const item = el('div');
+  item.append(el('dt', '', patientFieldNames[field] || field.replaceAll('_', ' ')),
+    el('dd', '', value || '—'));
+  container.append(item);
+}
+function clearLocalPatient() {
+  localPatientRequest++; localLinkRequest++;
+  localPatient = null;
+  $('localPatientResult').hidden = true;
+  $('localPatientDetails').replaceChildren(); $('localPatientVisits').replaceChildren();
+  $('localPatientError').textContent = ''; $('localPatientStatus').textContent = '';
+  $('localPatientRequestStatus').textContent = '';
+  $('localPatientLinkageStatus').textContent = ''; $('localPatientLinkageRequests').replaceChildren();
+  $('localPatientSearchButton').disabled = false;
+}
+async function loadLocalPatient(patientId, offset = 0) {
+  clearLocalPatient();
+  const request = localPatientRequest;
+  $('localPatientSearchButton').disabled = true;
+  $('localPatientStatus').textContent = 'Loading saved patient details…';
+  try {
+    const data = await informationPost('/api/patients/lookup', {
+      patient_id: patientId, offset, limit: localVisitPageSize
+    });
+    if (request !== localPatientRequest) return;
+    localPatient = data;
+    $('localPatientTitle').textContent = `Hospital ${data.hospital_id} · Local patient ${data.local_patient_id}`;
+    $('localPatientDetailsStatus').textContent = data.details
+      ? 'Latest confirmed patient details'
+      : 'Patient details are awaiting local review. Saved visit observations are available below.';
+    if (data.details) {
+      for (const field of Object.keys(patientFieldNames)) appendPatientDetail($('localPatientDetails'), field, data.details[field]);
+    }
+    for (const [index, visit] of data.visits.entries()) {
+      const row = el('details', 'patient-visit');
+      row.append(el('summary', '', `Visit ${data.offset + index + 1}${visit.visit_date ? ' · ' + visit.visit_date : ''}`));
+      const fields = el('dl', 'patient-detail-grid');
+      for (const [field, value] of Object.entries(visit)) {
+        if (!['hospital_id', 'local_patient_id'].includes(field)) appendPatientDetail(fields, field, value);
+      }
+      row.append(fields); $('localPatientVisits').append(row);
+    }
+    $('localPatientVisitPage').textContent = data.visit_total
+      ? `Visits ${data.offset + 1}–${data.offset + data.visits.length} of ${data.visit_total}`
+      : 'No saved visits';
+    $('localPatientPrevious').disabled = data.offset === 0;
+    $('localPatientNext').disabled = data.offset + data.visits.length >= data.visit_total;
+    $('localPatientRequest').disabled = false;
+    $('localPatientResult').hidden = false;
+    $('localPatientStatus').textContent = 'Patient found in this hospital database.';
+    await loadPatientLinkage(data);
+  } catch (error) {
+    if (request !== localPatientRequest) return;
+    $('localPatientStatus').textContent = '';
+    $('localPatientError').textContent = error.message;
+  } finally {
+    if (request === localPatientRequest) $('localPatientSearchButton').disabled = false;
+  }
+}
+async function loadPatientLinkage(patient, quiet = false) {
+  const request = ++localLinkRequest;
+  if (!quiet) $('localPatientLinkageStatus').textContent = 'Checking links with other hospitals…';
+  try {
+    const data = await informationPost('/api/information-requests/links', {patient_id: patient.local_patient_id});
+    if (localPatient !== patient || request !== localLinkRequest) return;
+    const messages = {
+      not_submitted: 'Patient found locally, but it has not been submitted to the broker.',
+      awaiting_linkage: 'Patient found locally. Broker linkage is pending or under review.',
+      no_linked_hospitals: 'Patient found. No linked records at other hospitals.'
+    };
+    $('localPatientLinkageStatus').textContent = data.status === 'linked'
+      ? `Linked with ${data.linked_hospitals.map(site => 'Hospital ' + site).join(', ')}.`
+      : messages[data.status] || 'Broker linkage status is unavailable.';
+    $('localPatientRequest').disabled = data.status !== 'linked';
+    const requests = $('localPatientLinkageRequests'); requests.replaceChildren();
+    if (data.latest_request) {
+      const latest = data.latest_request;
+      requests.append(el('p', 'result-details', `Latest request · ${new Date(latest.created_at).toLocaleString()}`));
+      for (const recipient of latest.recipients) {
+        const status = recipient.status === 'waiting' ? 'Waiting for approval / response'
+          : recipient.status === 'received' ? 'Response received' : recipient.status === 'declined' ? 'Request declined' : recipient.status;
+        requests.append(el('p', 'result-details', `Hospital ${recipient.site_id}: ${status}`));
+      }
+      if (!latest.recipients.length) requests.append(el('p', 'result-details', 'No linked hospitals were available for that request.'));
+      requests.append(requestButton('View latest request', () => openSentResponse(latest)));
+    } else if (data.status === 'linked') {
+      requests.append(el('p', 'result-details', 'No information request sent yet. Select Request information from linked hospitals to send one.'));
+    }
+  } catch (error) {
+    if (localPatient !== patient || request !== localLinkRequest) return;
+    $('localPatientLinkageStatus').textContent = `Patient found locally. Could not check broker links: ${error.message}`;
+    $('localPatientRequest').disabled = false;
+  }
+}
+$('informationPatient').addEventListener('input', clearLocalPatient);
+$('informationSearch').addEventListener('submit', event => {
+  event.preventDefault();
+  const patientId = $('informationPatient').value.trim();
+  if (patientId) return loadLocalPatient(patientId);
+  clearLocalPatient(); $('localPatientError').textContent = 'Enter a local patient ID';
+});
+$('localPatientPrevious').addEventListener('click', () => {
+  if (localPatient) return loadLocalPatient(localPatient.local_patient_id, Math.max(0, localPatient.offset - localVisitPageSize));
+});
+$('localPatientNext').addEventListener('click', () => {
+  if (localPatient) return loadLocalPatient(localPatient.local_patient_id, localPatient.offset + localVisitPageSize);
+});
+$('localPatientRequest').addEventListener('click', async () => {
+  const patient = localPatient;
+  if (!patient || informationBusy) return;
+  let sent = false;
+  informationBusy = true; $('localPatientRequest').disabled = true;
+  $('localPatientRequestStatus').textContent = 'Sending information request…';
+  try {
+    const created = await informationPost('/api/information-requests', {patient_id: patient.local_patient_id});
+    sent = true;
+    if (localPatient === patient) $('localPatientRequestStatus').textContent = created.recipient_count === 0
+      ? 'No linked records at other hospitals. No information requests were sent.'
+      : 'Request sent. Waiting for the linked hospitals to respond.';
+  } catch (error) {
+    if (localPatient === patient) $('localPatientRequestStatus').textContent = error.message;
+  } finally {
+    informationBusy = false;
+    if (localPatient === patient) $('localPatientRequest').disabled = false;
+  }
+  if (sent) {
+    informationFolders.outgoing.offset = 0;
+    await setInformationFolder('outgoing');
+  } else await refreshInformation();
+  if (localPatient === patient) await loadPatientLinkage(patient);
+});
+
+function setInformationFolder(folder) {
+  informationFolder = folder;
+  for (const [name, suffix] of [['incoming', 'Incoming'], ['outgoing', 'Outgoing'], ['received', 'Received']]) {
+    const panel = $('information' + suffix + 'Panel'), button = $('information' + suffix + 'Tab');
+    if (panel) panel.hidden = name !== folder;
+    if (button) { button.className = `button ${name === folder ? 'primary' : 'secondary'}`; button.setAttribute('aria-pressed', String(name === folder)); }
+  }
+  renderActiveInformationFolder();
+  return refreshInformation();
+}
+function informationPaging() {
+  const folder = informationFolders[informationFolder];
+  $('informationPage').textContent = folder.total
+    ? `${folder.offset + 1}–${Math.min(folder.offset + informationPageSize, folder.total)} of ${folder.total}` : 'No requests or responses';
+  $('informationPrevious').disabled = folder.offset === 0;
+  $('informationNext').disabled = folder.offset + informationPageSize >= folder.total;
+}
+function requestButton(label, action, secondary = true) {
+  const button = el('button', `button ${secondary ? 'secondary' : 'primary'}`, label);
+  button.type = 'button'; button.addEventListener('click', action); return button;
+}
+function renderActiveInformationFolder() {
+  const state = informationFolders[informationFolder];
+  const suffix = {incoming: 'Incoming', outgoing: 'Outgoing', received: 'Received'}[informationFolder];
+  const container = $('information' + suffix);
+  if (!container) return;
+  if (state.loaded) renderInformationList(informationFolder, state.items);
+  else container.replaceChildren(el('p', 'result-details', state.error || 'Loading…'));
+  informationPaging();
+}
+function renderInformationList(folder, items) {
+  const suffix = {incoming: 'Incoming', outgoing: 'Outgoing', received: 'Received'}[folder];
+  const container = $('information' + suffix); if (!container) return;
+  container.replaceChildren();
+  if (!items.length) {
+    container.append(el('p', 'result-details', {incoming: 'No pending requests.', outgoing: 'No sent requests.', received: 'No received responses yet.'}[folder])); return;
+  }
+  const wrap = el('div', 'table-scroll'), table = el('table'), head = el('tr');
+  for (const name of [folder === 'received' ? 'Received' : 'Requested', 'Local patient', 'Hospital / status', 'Actions']) head.append(el('th', '', name));
+  const thead = el('thead'); thead.append(head); table.append(thead);
+  const body = el('tbody');
+  for (const item of items) {
+    const row = el('tr');
+    const time = el('td', '', new Date(item.created_at || item.recorded_at).toLocaleString());
+    time.append(el('small', 'file-meta', ` · Request ${String(item.request_id || item.id).slice(0, 8)}`));
+    row.append(time, el('td', '', item.patient_id || item.local_patient_id));
+    const actions = el('td', 'request-actions');
+    if (folder === 'received') {
+      row.append(el('td', '', `From Hospital ${item.peer_site} · Received`));
+      actions.append(requestButton('View received details', () => openArchivedResponse(item)));
+    } else if (folder === 'incoming') {
+      const state = item.sending ? 'Sending response — awaiting receipt' : item.status === 'received' ? 'Response delivered'
+        : item.status === 'declined' ? 'Declined' : 'Awaiting your response';
+      row.append(el('td', '', `Hospital ${item.requester_site} · ${state}`));
+      if (!item.sending && (!item.status || item.status === 'waiting')) {
+        actions.append(requestButton('Review details', () => openResponseReview(item), false), requestButton('Decline', () => openDeclineReview(item)));
+      } else if (item.sent_history_id) {
+        actions.append(requestButton(item.status === 'declined' ? 'View decision' : 'View sent details', () => openArchivedResponse({id: item.sent_history_id, direction: 'sent'})));
+      } else actions.append(requestButton('View history', () => openCompletedIncoming(item)));
+    } else {
+      row.append(el('td', '', item.recipients.length ? item.recipients.map(r => `Hospital ${r.site_id}: ${r.status}`).join(' · ') : 'No linked hospitals'));
+      actions.append(requestButton('View', () => openSentResponse(item)));
+    }
+    row.append(actions); body.append(row);
+  }
+  table.append(body); wrap.append(table); container.append(wrap);
+}
+function deliveryWarnings(errors) {
+  const output = $('informationDeliveryError'); if (!output) return;
+  output.textContent = (errors || []).map(item => `Hospital ${item.site_id}: ${item.message}`).join(' ');
+}
 async function refreshInformation() {
   if (informationBusy) return;
-  try {
-    const data = await getJson('/api/information-requests');
-    $('informationError').textContent = '';
-    const incoming = $('informationIncoming');
-    const newRequests = data.incoming.filter(item => !seenInformationRequests.has(item.id));
+  const request = ++informationListRequest;
+  const params = `?incoming_offset=${informationFolders.incoming.offset}&outgoing_offset=${informationFolders.outgoing.offset}&limit=${informationPageSize}&incoming_history=${includeCompletedRequests}`;
+  const tasks = [getJson('/api/information-requests' + params).then(async data => {
+    if (request !== informationListRequest) return;
+    $('informationError').textContent = ''; deliveryWarnings(data.delivery_errors);
+    for (const folder of ['incoming', 'outgoing']) {
+      const state = informationFolders[folder]; state.items = data[folder]; state.total = data[`${folder}_total`] ?? data[folder].length;
+      state.loaded = true; state.error = '';
+      if (state.offset >= state.total && state.offset > 0) {
+        state.offset = Math.max(0, Math.floor((state.total - 1) / informationPageSize) * informationPageSize); return refreshInformation();
+      }
+    }
+    $('informationIncomingTab').textContent = `Incoming (${informationFolders.incoming.total})`;
+    $('informationOutgoingTab').textContent = `Sent requests (${informationFolders.outgoing.total})`;
+    renderActiveInformationFolder();
+    const newRequests = data.incoming.filter(item => !seenInformationRequests.has(item.id) && !item.sending && (!item.status || item.status === 'waiting'));
     data.incoming.forEach(item => seenInformationRequests.add(item.id));
     if (newRequests.length && !$('informationDialog').open && !document.querySelector('dialog[open]')) {
-      const list = $('informationDialogList'); list.replaceChildren();
-      newRequests.forEach(item => list.append(el('p', '', `Hospital ${item.requester_site}: local patient ID ${item.patient_id}`)));
+      $('informationDialogList').replaceChildren(el('p', '', `${newRequests.length} new request${newRequests.length === 1 ? '' : 's'} on this page. Open Incoming to review them.`));
       $('informationDialog').showModal();
     }
-    if (incoming.contains(document.activeElement)) return;
-    // Preserve any note currently being typed while polling.
-    const drafts = new Map([...incoming.querySelectorAll('textarea')].map(t => [t.dataset.request, t.value]));
-    incoming.replaceChildren();
-    if (!data.incoming.length) incoming.append(el('p', 'result-details', 'No pending requests.'));
-    data.incoming.forEach(item => {
-      const box = el('form', 'information-item');
-      box.append(el('p', '', `Hospital ${item.requester_site} requests information for local patient ID ${item.patient_id}.`));
-      const note = el('textarea'); note.required = true; note.maxLength = 10000; note.dataset.request = item.id; note.value = drafts.get(item.id) || ''; note.setAttribute('aria-label', `Note for patient ${item.patient_id}`);
-      const button = el('button', 'button primary', 'Submit note'); button.type = 'submit';
-      box.append(note, button);
-      box.addEventListener('submit', async event => {
-        event.preventDefault(); informationBusy = true; button.disabled = true;
-        try { await informationPost(`/api/information-requests/${encodeURIComponent(item.id)}/response`, {note: note.value}); }
-        catch (error) { $('informationError').textContent = error.message; informationBusy = false; button.disabled = false; return; }
-        informationBusy = false; button.disabled = false; note.blur();
-        await refreshInformation();
-      });
-      incoming.append(box);
-    });
-    const outgoing = $('informationOutgoing'); outgoing.replaceChildren();
-    if (!data.outgoing.length) outgoing.append(el('p', 'result-details', 'No sent requests.'));
-    data.outgoing.forEach(item => {
-      const box = el('div', 'information-item'); box.append(el('strong', '', `Patient ID ${item.patient_id}`));
-      if (!item.recipients.length) box.append(el('p', '', 'No linked records at other hospitals.'));
-      item.recipients.forEach(recipient => {
-        box.append(el('p', '', `${recipient.status === 'received' ? 'Received from' : 'Waiting for'} hospital ${recipient.site_id}`));
-        if (recipient.note) box.append(el('p', 'result-details', recipient.note));
-      });
-      outgoing.append(box);
-    });
-  } catch (error) { $('informationError').textContent = error.message; }
+    if (localPatient && !$('localPatientResult').hidden) await loadPatientLinkage(localPatient, true);
+    if (responseReview?.source === 'outgoing') await loadSentResponse(responseReview);
+  }).catch(error => {
+    if (request !== informationListRequest) return;
+    $('informationError').textContent = `${error.message}. Saved responses can still be opened in Received responses.`;
+    for (const folder of ['incoming', 'outgoing']) informationFolders[folder].error = 'Could not load requests. Try again.';
+    renderActiveInformationFolder();
+  }), getJson(`/api/information-responses?direction=received&offset=${informationFolders.received.offset}&limit=${informationPageSize}`).then(data => {
+    if (request !== informationListRequest) return;
+    const state = informationFolders.received;
+    if (state.loaded && data.total > state.total && $('informationNotice')) $('informationNotice').textContent = 'A new response has arrived. Open Received responses to view the details.';
+    state.items = data.items; state.total = data.total; state.loaded = true; state.error = '';
+    if (state.offset >= state.total && state.offset > 0) { state.offset = Math.max(0, Math.floor((state.total - 1) / informationPageSize) * informationPageSize); return refreshInformation(); }
+    if ($('informationReceivedTab')) $('informationReceivedTab').textContent = `Received responses (${state.total})`;
+    if (data.delivery_errors?.length) deliveryWarnings(data.delivery_errors);
+    renderActiveInformationFolder();
+  }).catch(error => {
+    if (request !== informationListRequest) return;
+    informationFolders.received.error = error.message; renderActiveInformationFolder();
+  })];
+  await Promise.allSettled(tasks);
 }
-$('informationSearch').addEventListener('submit', async event => {
-  event.preventDefault(); informationBusy = true;
-  try { await informationPost('/api/information-requests', {patient_id: $('informationPatient').value}); $('informationPatient').value = ''; }
-  catch (error) { $('informationError').textContent = error.message; informationBusy = false; return; }
-  informationBusy = false; await refreshInformation();
+function beginInformationDialog(title, review) {
+  responseReview = review; responseReviewRequest++;
+  $('informationReviewTitle').textContent = title;
+  $('informationReviewContent').replaceChildren(); $('informationReviewError').textContent = '';
+  $('informationReviewSend').hidden = false; $('informationReviewSend').disabled = true;
+  $('informationReviewCancel').textContent = 'Cancel';
+  $('informationReviewDialog').showModal();
+}
+function responseFields(container, fields) {
+  const list = el('dl', 'patient-detail-grid');
+  for (const [field, value] of Object.entries(fields || {})) appendPatientDetail(list, field, value);
+  container.append(list);
+}
+async function openResponseReview(item) {
+  beginInformationDialog(`Request from Hospital ${item.requester_site} · Your patient ${item.patient_id}`,
+    {mode: 'send', item, fields: new Set(), visits: new Set(), note: '', offset: 0, revision: null, saving: false});
+  $('informationReviewSend').textContent = 'Send selected details';
+  return loadResponsePreview();
+}
+async function loadResponsePreview() {
+  const review = responseReview, request = ++responseReviewRequest;
+  const content = $('informationReviewContent'); content.replaceChildren(el('p', '', 'Loading local patient details…'));
+  $('informationReviewSend').disabled = true;
+  try {
+    const data = await getJson(`/api/information-requests/${review.item.id}/preview?offset=${review.offset}&limit=20`);
+    if (review !== responseReview || request !== responseReviewRequest) return;
+    if (review.revision && review.revision !== data.revision) throw new Error('Patient details changed. Close and reopen this review.');
+    review.revision = data.revision;
+    content.replaceChildren(el('p', 'result-details', 'Select the information to share. Only selected personal details and the clinical fields of selected visits will be sent.'));
+    content.append(el('p', 'result-details', `Request ${review.item.id} · ${review.item.created_at ? new Date(review.item.created_at).toLocaleString() : ''}`));
+    if (data.details) {
+      content.append(el('h3', '', 'Personal details (optional)'));
+      const details = el('div', 'response-choices');
+      for (const [field, value] of Object.entries(data.details)) {
+        const label = el('label', 'response-choice'), checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.checked = review.fields.has(field);
+        checkbox.addEventListener('change', () => { checkbox.checked ? review.fields.add(field) : review.fields.delete(field); updateResponseSelection(); });
+        label.append(checkbox, el('span', '', `${patientFieldNames[field] || field}: ${value || '—'}`)); details.append(label);
+      }
+      content.append(details);
+    } else content.append(el('p', '', 'Personal details are awaiting local review.'));
+    content.append(el('h3', '', 'Clinical visits'));
+    for (const visit of data.visits) {
+      const box = el('div', 'response-visit'), label = el('label', 'response-choice'), checkbox = el('input');
+      checkbox.type = 'checkbox'; checkbox.checked = review.visits.has(visit.id);
+      checkbox.addEventListener('change', () => { checkbox.checked ? review.visits.add(visit.id) : review.visits.delete(visit.id); updateResponseSelection(); });
+      label.append(checkbox, el('span', '', `Share visit ${visit.fields.visit_date || ''}`)); box.append(label);
+      responseFields(box, visit.fields); content.append(box);
+    }
+    const paging = el('div', 'patient-pagination');
+    paging.append(el('span', '', `${data.visit_total ? data.offset + 1 : 0}–${data.offset + data.visits.length} of ${data.visit_total} visits`));
+    const previous = requestButton('Previous visits', () => { review.offset = Math.max(0, review.offset - 20); return loadResponsePreview(); }); previous.disabled = review.offset === 0;
+    const next = requestButton('Next visits', () => { review.offset += 20; return loadResponsePreview(); }); next.disabled = review.offset + data.visits.length >= data.visit_total;
+    paging.append(previous, next); content.append(paging);
+    const noteLabel = el('label', 'response-note'); noteLabel.append(el('span', '', 'Additional note (optional)'));
+    const note = el('textarea'); note.maxLength = 2000; note.value = review.note;
+    note.addEventListener('input', () => { review.note = note.value; updateResponseSelection(); }); noteLabel.append(note); content.append(noteLabel);
+    const summary = el('p', 'result-details'); review.summary = summary; content.append(summary);
+    $('informationReviewError').textContent = ''; updateResponseSelection();
+  } catch (error) { if (review === responseReview && request === responseReviewRequest) $('informationReviewError').textContent = error.message; }
+}
+function updateResponseSelection() {
+  const review = responseReview; if (!review || review.mode !== 'send') return;
+  const summary = review.summary;
+  if (summary) summary.textContent = `${review.fields.size} personal fields · ${review.visits.size} visits selected · To Hospital ${review.item.requester_site}`;
+  $('informationReviewSend').disabled = review.saving || !review.revision || (!review.fields.size && !review.visits.size && !review.note.trim()) || review.visits.size > 100;
+}
+function openDeclineReview(item) {
+  beginInformationDialog('Decline information request', {mode: 'decline', item, saving: false});
+  $('informationReviewContent').append(el('p', '', `Decline Hospital ${item.requester_site}’s request for your patient ${item.patient_id}? No patient details will be sent. The requester will see Declined.`));
+  $('informationReviewSend').textContent = 'Decline request'; $('informationReviewSend').disabled = false;
+}
+function renderSavedResponse(content, response) {
+  if (response.prepared_at) content.append(el('p', 'result-details', `Details prepared ${new Date(response.prepared_at).toLocaleString()}`));
+  responseFields(content, response.details);
+  for (const [index, visit] of (response.visits || []).entries()) {
+    const row = el('details', 'patient-visit'); row.append(el('summary', '', `Visit ${index + 1}${visit.visit_date ? ' · ' + visit.visit_date : ''}`)); responseFields(row, visit); content.append(row);
+  }
+  if (response.note) content.append(el('p', 'response-note-text', response.note));
+}
+async function openArchivedResponse(item) {
+  beginInformationDialog('Saved patient response', {mode: 'view', source: 'archive', item});
+  $('informationReviewSend').hidden = true; $('informationReviewCancel').textContent = 'Close';
+  const review = responseReview;
+  try {
+    const data = await getJson(`/api/information-responses/${item.id}?direction=${item.direction || 'received'}`);
+    if (review !== responseReview) return;
+    const content = $('informationReviewContent');
+    content.append(el('h3', '', `${data.direction === 'sent' ? 'To' : 'From'} Hospital ${data.peer_site} · Your patient ${data.local_patient_id}`));
+    content.append(el('p', 'result-details', `Request ${data.request_id} · ${data.status}`));
+    renderSavedResponse(content, data.payload);
+  } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }
+}
+async function openCompletedIncoming(item) {
+  beginInformationDialog('Request history', {mode: 'view', item});
+  $('informationReviewSend').hidden = true; $('informationReviewCancel').textContent = 'Close';
+  const review = responseReview;
+  try {
+    const data = await getJson(`/api/information-requests/${item.id}`);
+    if (review !== responseReview) return;
+    $('informationReviewContent').append(el('p', '', `Request from Hospital ${data.requester_site} · ${data.status}`));
+    if (data.sent_response) renderSavedResponse($('informationReviewContent'), data.sent_response.payload);
+    else $('informationReviewContent').append(el('p', '', 'A sent-detail copy is not available for this older request.'));
+  } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }
+}
+async function openSentResponse(item) {
+  beginInformationDialog(`Sent request · Your patient ${item.patient_id}`, {mode: 'view', source: 'outgoing', item});
+  $('informationReviewSend').hidden = true; $('informationReviewCancel').textContent = 'Close';
+  return loadSentResponse(responseReview);
+}
+async function loadSentResponse(review) {
+  try {
+    const data = await getJson(`/api/information-requests/${review.item.id}`);
+    if (review !== responseReview) return;
+    const fingerprint = JSON.stringify(data); if (review.fingerprint === fingerprint) return; review.fingerprint = fingerprint;
+    const content = $('informationReviewContent'); content.replaceChildren();
+    content.append(el('p', 'result-details', `Requested ${new Date(data.created_at).toLocaleString()}`));
+    if (!data.recipients.length) content.append(el('p', '', 'No linked records at other hospitals.'));
+    for (const recipient of data.recipients) {
+      content.append(el('h3', '', `Hospital ${recipient.site_id} · ${recipient.status}`));
+      if (recipient.response) renderSavedResponse(content, recipient.response);
+      else content.append(el('p', 'result-details', recipient.delivery_error || (recipient.status === 'declined' ? 'This hospital declined the request.' : 'Waiting for this hospital’s response.')));
+    }
+  } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }
+}
+function closeResponseReview() { if (!responseReview?.saving) $('informationReviewDialog').close(); }
+$('informationReviewClose').addEventListener('click', closeResponseReview);
+$('informationReviewCancel').addEventListener('click', closeResponseReview);
+$('informationReviewDialog').addEventListener('cancel', event => { if (responseReview?.saving) event.preventDefault(); });
+$('informationReviewDialog').addEventListener('close', () => { responseReview = null; responseReviewRequest++; });
+$('informationReviewSend').addEventListener('click', async () => {
+  const review = responseReview; if (!review || review.saving || review.mode === 'view') return;
+  review.saving = true; $('informationReviewSend').disabled = true;
+  try {
+    const base = `/api/information-requests/${review.item.id}`;
+    await informationPost(base + (review.mode === 'decline' ? '/decline' : '/selected-response'), review.mode === 'decline' ? {} : {
+      revision: review.revision, fields: [...review.fields], visit_ids: [...review.visits], note: review.note.trim()
+    });
+    review.saving = false; $('informationReviewDialog').close();
+    if ($('informationNotice')) $('informationNotice').textContent = review.mode === 'decline' ? 'Request declined.' : 'Response queued for delivery. Its saved copy is available under Incoming with Include completed enabled.';
+    await refreshInformation();
+  } catch (error) {
+    if (review === responseReview) {
+      review.saving = false; $('informationReviewError').textContent = error.message;
+      if (review.mode === 'send') updateResponseSelection(); else $('informationReviewSend').disabled = false;
+    }
+  }
 });
 refreshInformation();
 setInterval(refreshInformation, 10000);

@@ -16,8 +16,8 @@ from typing import Annotated
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, StrictStr
-from src.hospital import pipeline, broker_client, cleaning, information_crypto, database
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+from src.hospital import pipeline, broker_client, cleaning, information_crypto, information_response, information_delivery, database
 
 RUNTIME = Path(os.environ.get("PPRL_RUNTIME_DIR", Path(__file__).resolve().parents[1] / "runtime")).resolve()
 MAX_FILES = 20
@@ -58,6 +58,8 @@ async def lifespan(app: FastAPI):
             broker_client.tls_context(site)
     RUNTIME.mkdir(parents=True, exist_ok=True)
     app.state.hospital_store = database.configured_store()
+    if re.fullmatch(r"[0-9]+", os.environ.get("HOSPITAL_ID", "")):
+        information_delivery.import_received(RUNTIME, os.environ["HOSPITAL_ID"], app.state.hospital_store)
     # An interrupted local process cannot resume in-memory background work.
     for manifest in RUNTIME.glob("*/job.json"):
         job = json.loads(manifest.read_text(encoding="utf-8"))
@@ -472,6 +474,33 @@ def information_site():
     return site
 
 
+class LocalPatientSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    patient_id: StrictStr = Field(min_length=1, max_length=200)
+    offset: StrictInt = Field(default=0, ge=0)
+    limit: StrictInt = Field(default=20, ge=1, le=100)
+
+
+@app.post("/api/patients/lookup")
+def local_patient_lookup(body: LocalPatientSearch):
+    # The client cannot select another hospital or put patient IDs in access logs.
+    site = os.environ.get("HOSPITAL_ID", "")
+    if not re.fullmatch(r"[0-9]+", site):
+        raise HTTPException(503, "Set HOSPITAL_ID in this backend's environment to search its hospital database")
+    store = getattr(app.state, "hospital_store", None)
+    if store is None:
+        raise HTTPException(503, "Hospital database is not configured")
+    if store.hospital_id and store.hospital_id != site:
+        raise HTTPException(503, "Hospital identity changed. Restart this backend with its correct configuration")
+    try:
+        patient = store.get_patient(site, body.patient_id, offset=body.offset, limit=body.limit)
+    except database.HospitalStorageError:
+        raise HTTPException(503, "Hospital database is unavailable. Try again later") from None
+    if patient is None:
+        raise HTTPException(404, "Patient not found in this hospital's saved uploads")
+    return patient
+
+
 def information_file(kind, request_id, site):
     request_id = str(uuid.UUID(str(request_id)))
     if not re.fullmatch(r"[0-9]+", str(site)):
@@ -491,11 +520,19 @@ def retry_information_responses():
     directory = RUNTIME / "information" / "outbox"
     for path in directory.glob("*.json"):
         try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-            result = broker_client.information_request(site, "POST", f"/{uuid.UUID(item['request_id'])}/response", item["envelope"])
-            if result.get("status") == "received":
-                path.unlink(missing_ok=True)
-        except (HTTPException, OSError, ValueError, KeyError):
+            rid = str(uuid.UUID(path.stem.split('_')[0]))
+            with job_lock(rid):
+                if not path.exists():
+                    continue
+                item = json.loads(path.read_text(encoding="utf-8"))
+                result = broker_client.information_request(site, "POST", f"/{uuid.UUID(item['request_id'])}/response", item["envelope"])
+                store = getattr(app.state, "hospital_store", None)
+                if store:
+                    store.information_response_status(site, item['request_id'],
+                        "received" if result.get("status") == "received" else "awaiting_receipt")
+                if result.get("status") == "received":
+                    path.unlink(missing_ok=True)
+        except (HTTPException, OSError, ValueError, KeyError, database.HospitalStorageError):
             continue
 
 
@@ -503,14 +540,18 @@ def information_retry_loop(stop):
     while not stop.is_set():
         try:
             retry_information_responses()
-        except HTTPException:
+            site = information_site()
+            data = broker_client.information_request(site, "GET", "?limit=1")
+            information_delivery.receive(data, site, RUNTIME, getattr(app.state, "hospital_store", None),
+                                         broker_client.information_request, save_information)
+        except (HTTPException, OSError, ValueError, database.HospitalStorageError):
             pass
         stop.wait(5)
 
 
 class PatientInformationSearch(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    patient_id: StrictStr
+    patient_id: StrictStr = Field(min_length=1, max_length=200)
 
 
 class PatientInformationNote(BaseModel):
@@ -519,36 +560,32 @@ class PatientInformationNote(BaseModel):
 
 
 @app.get("/api/information-requests")
-def information_requests():
+def information_requests(incoming_offset: int = Query(0, ge=0), outgoing_offset: int = Query(0, ge=0),
+                         limit: int = Query(10, ge=1, le=50), incoming_history: bool = Query(False)):
     site = information_site()
-    data = broker_client.information_request(site, "GET", "")
-    for delivery in data.pop("deliveries", []):
-        try:
-            request_id, sender = str(uuid.UUID(delivery["request_id"])), delivery["site_id"]
-            path = information_file("received", request_id, sender)
-            envelope = {key: delivery[key] for key in ("algorithm", "encrypted_key", "nonce", "ciphertext")}
-            note = information_crypto.decrypt_note(envelope, request_id, sender, site)
-            saved_delivery = {"request_id": request_id, "site_id": sender,
-                              "patient_id": delivery["patient_id"], "note": note}
-            if path.exists():
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                if saved != saved_delivery:
-                    continue
-            else:
-                save_information(path, saved_delivery)
-            broker_client.information_request(site, "POST", f"/{request_id}/ack/{sender}")
-        except (HTTPException, OSError, ValueError, KeyError):
-            continue
+    suffix = f"?incoming_offset={incoming_offset}&outgoing_offset={outgoing_offset}&limit={limit}&incoming_history={str(incoming_history).lower()}"
+    data = broker_client.information_request(site, "GET", suffix)
+    data = information_delivery.receive(data, site, RUNTIME, getattr(app.state, "hospital_store", None),
+                                        broker_client.information_request, save_information)
     for item in data["outgoing"]:
         for recipient in item["recipients"]:
             path = information_file("received", item["id"], recipient["site_id"])
             if path.exists():
                 try:
-                    recipient["note"] = json.loads(path.read_text(encoding="utf-8"))["note"]
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    recipient["has_response"] = True
+                    if "note" in saved:
+                        recipient["note"] = saved["note"]
                     recipient["status"] = "received"
                 except (OSError, ValueError, KeyError):
                     pass
-    data["incoming"] = [item for item in data["incoming"] if not information_file("outbox", item["id"], site).exists()]
+    for item in data["incoming"]:
+        item["sending"] = item.get("status", "waiting") == "waiting" and information_file("outbox", item["id"], site).exists()
+        store = getattr(app.state, "hospital_store", None)
+        if store:
+            archived = store.information_history(site, "sent", request_id=item["id"])["items"]
+            if archived:
+                item["sent_history_id"] = archived[0]["id"]
     return data
 
 
@@ -557,22 +594,193 @@ def create_information_request(body: PatientInformationSearch):
     return broker_client.information_request(information_site(), "POST", "", body.model_dump())
 
 
+@app.post("/api/information-requests/links")
+def patient_information_links(body: PatientInformationSearch):
+    return broker_client.information_request(information_site(), "POST", "/links", body.model_dump())
+
+
 @app.post("/api/information-requests/{request_id}/response")
 def respond_information_request(request_id: uuid.UUID, body: PatientInformationNote):
     site = information_site()
-    # Confirm this hospital is a recipient before keeping a local response.
-    inbox = broker_client.information_request(site, "GET", "")["incoming"]
-    if not any(str(item["id"]) == str(request_id) for item in inbox):
-        raise HTTPException(404, "Request not found")
-    path = information_file("outbox", request_id, site)
     note = body.note.strip()
     if not note or len(note) > 10000:
         raise HTTPException(422, "Note must contain 1 to 10000 characters")
-    request = next(item for item in inbox if str(item["id"]) == str(request_id))
-    item = {"request_id": str(request_id), "envelope": information_crypto.encrypt_note(
-        note, str(request_id), site, str(request["requester_site"]))}
-    if path.exists() and json.loads(path.read_text(encoding="utf-8")) != item:
-        raise HTTPException(409, "A response is already pending")
-    save_information(path, item)
-    retry_information_responses()
+    path = information_file("outbox", request_id, site)
+    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()
+    with job_lock(str(request_id)):
+        if path.exists():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if existing.get("note_digest") != digest:
+                raise HTTPException(409, "A response is already pending")
+        else:
+            request = incoming_information(request_id, site)
+            archive_information_response(site, "sent", request_id, request["requester_site"], request["patient_id"],
+                                         {"note": note}, "queued", digest)
+            save_information(path, {"request_id": str(request_id), "note_digest": digest,
+                "envelope": information_crypto.encrypt_note(note, str(request_id), site, str(request["requester_site"]))})
+        retry_information_responses()
     return {"status": "pending"}
+
+
+
+class PatientInformationSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    revision: StrictStr = Field(min_length=64, max_length=64)
+    fields: list[StrictStr] = Field(default_factory=list, max_length=10)
+    visit_ids: list[StrictStr] = Field(default_factory=list, max_length=100)
+    note: StrictStr = Field(default="", max_length=2000)
+
+
+def incoming_information(request_id, site):
+    request = broker_client.information_request(site, "GET", f"/{request_id}")
+    if request.get("direction") != "incoming":
+        raise HTTPException(404, "Incoming request not found")
+    if request.get("status") != "waiting":
+        raise HTTPException(409, "This request has already been answered or is being delivered")
+    return request
+
+
+def response_patient(site, patient_id, **options):
+    store = getattr(app.state, "hospital_store", None)
+    if store is None:
+        raise HTTPException(503, "Hospital database is not configured")
+    if store.hospital_id and store.hospital_id != site:
+        raise HTTPException(503, "Hospital identity changed. Restart this backend")
+    try:
+        patient = store.get_patient(site, patient_id, include_visit_ids=True, **options)
+    except database.HospitalStorageError:
+        raise HTTPException(503, "Hospital database is unavailable") from None
+    if patient is None:
+        raise HTTPException(404, "Patient not found in this hospital's saved uploads")
+    return patient
+
+
+@app.get("/api/information-requests/{request_id}")
+def information_detail(request_id: uuid.UUID):
+    site = information_site()
+    result = broker_client.information_request(site, "GET", f"/{request_id}")
+    if result.get("direction") == "outgoing":
+        store = getattr(app.state, "hospital_store", None)
+        saved_rows = store.information_history(site, "received", request_id=request_id)["items"] if store else []
+        saved_by_peer = {item["peer_site"]: item for item in saved_rows}
+        for recipient in result["recipients"]:
+            archived = saved_by_peer.get(str(recipient["site_id"]))
+            if archived:
+                recipient["response"] = archived["payload"]
+                recipient["status"] = "received"
+            path = information_file("received", request_id, recipient["site_id"])
+            if path.exists():
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                recipient["response"] = saved.get("payload", {"note": saved.get("note", "")})
+                recipient["status"] = "received"
+            if recipient["status"] == "received" and "response" not in recipient:
+                recipient["delivery_error"] = "Delivery was acknowledged previously, but this hospital has no saved copy in its current runtime/database. Check its original storage."
+    else:
+        store = getattr(app.state, "hospital_store", None)
+        if store:
+            archived = store.information_history(site, "sent", request_id=request_id)["items"]
+            if archived:
+                result["sent_response"] = archived[0]
+    return result
+
+
+@app.get("/api/information-requests/{request_id}/preview")
+def preview_information_response(request_id: uuid.UUID, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50)):
+    site = information_site()
+    request = incoming_information(request_id, site)
+    patient = response_patient(site, request["patient_id"], offset=offset, limit=limit)
+    return {"request": request, **information_response.preview(patient)}
+
+
+@app.post("/api/information-requests/{request_id}/selected-response")
+def send_selected_information(request_id: uuid.UUID, body: PatientInformationSelection):
+    site = information_site()
+    path = information_file("outbox", request_id, site)
+    selection_digest = hashlib.sha256(json.dumps(body.model_dump(), sort_keys=True).encode()).hexdigest()
+    with job_lock(str(request_id)):
+        if path.exists():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if existing.get("selection_digest") != selection_digest:
+                raise HTTPException(409, "A different response is already being delivered")
+        else:
+            request = incoming_information(request_id, site)
+            store = getattr(app.state, "hospital_store", None)
+            archived = store.information_history(site, "sent", request_id=request_id)["items"] if store else []
+            if archived:
+                if archived[0].get("selection_digest") != selection_digest:
+                    raise HTTPException(409, "An approved response already exists. Retry the same selection")
+                text = json.dumps(archived[0]["payload"], ensure_ascii=False)
+            else:
+                patient = response_patient(site, request["patient_id"])
+                text = information_response.build_response(patient, body.fields, body.visit_ids, body.revision,
+                    body.note, request_id, site, str(request["requester_site"]), now())
+                archive_information_response(site, "sent", request_id, request["requester_site"], request["patient_id"],
+                                             json.loads(text), "queued", selection_digest)
+            try:
+                envelope = information_crypto.encrypt_note(text, str(request_id), site, str(request["requester_site"]))
+            except (OSError, ValueError):
+                raise HTTPException(503, "Response could not be encrypted. Check this hospital's encryption-key bundle") from None
+            save_information(path, {"request_id": str(request_id), "envelope": envelope, "selection_digest": selection_digest})
+        retry_information_responses()
+    return {"status": "pending"}
+
+
+@app.post("/api/information-requests/{request_id}/decline")
+def decline_information_request(request_id: uuid.UUID):
+    site = information_site()
+    with job_lock(str(request_id)):
+        if information_file("outbox", request_id, site).exists():
+            raise HTTPException(409, "A response is already being delivered")
+        request = broker_client.information_request(site, "GET", f"/{request_id}")
+        if request.get("direction") != "incoming":
+            raise HTTPException(404, "Incoming request not found")
+        result = broker_client.information_request(site, "POST", f"/{request_id}/decline")
+        store = getattr(app.state, "hospital_store", None)
+        archived = store.information_history(site, "sent", request_id=request_id)["items"] if store else []
+        if archived:
+            store.information_response_status(site, request_id, "declined")
+        else:
+            archive_information_response(site, "sent", request_id, request["requester_site"], request["patient_id"], {}, "declined")
+        return result
+
+
+def archive_information_response(site, direction, request_id, peer, patient_id, payload, status, digest=None):
+    store = getattr(app.state, 'hospital_store', None)
+    if not store:
+        return
+    try:
+        store.save_information_response(site, direction, request_id, peer, patient_id, payload, status, digest)
+    except (database.HospitalStorageError, ValueError):
+        raise HTTPException(503, 'Response history could not be saved in the hospital database') from None
+
+
+@app.get('/api/information-responses')
+def response_history(direction: str = Query('received', pattern='^(received|sent)$'),
+                     offset: int = Query(0, ge=0), limit: int = Query(10, ge=1, le=50)):
+    site = information_site()
+    store = getattr(app.state, 'hospital_store', None)
+    if not store:
+        raise HTTPException(503, 'Hospital database is not configured')
+    try:
+        result = store.information_history(site, direction, offset=offset, limit=limit)
+        result['delivery_errors'] = information_delivery.read_errors(RUNTIME)
+        return result
+    except database.HospitalStorageError:
+        raise HTTPException(503, 'Hospital response history is unavailable') from None
+
+
+@app.get('/api/information-responses/{history_id}')
+def response_history_detail(history_id: str, direction: str = Query('received', pattern='^(received|sent)$')):
+    site = information_site()
+    if not re.fullmatch(r'[0-9a-f]{32}', history_id):
+        raise HTTPException(404, 'Response not found')
+    store = getattr(app.state, 'hospital_store', None)
+    if not store:
+        raise HTTPException(503, 'Hospital database is not configured')
+    try:
+        rows = store.information_history(site, direction, record_id=history_id)['items']
+    except database.HospitalStorageError:
+        raise HTTPException(503, 'Hospital response history is unavailable') from None
+    if not rows:
+        raise HTTPException(404, 'Response not found')
+    return rows[0]

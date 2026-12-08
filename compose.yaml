@@ -14,14 +14,13 @@ services:
         aliases: [hospital-backend]
       hospital-private: {}
     environment:
+      HOSPITAL_ID: ${HOSPITAL_ID:?Set numeric hospital ID}
       PPRL_RUNTIME_DIR: /app/runtime
       PPRL_BROKER_URL: https://broker-proxy:8443
       PPRL_TLS_DIR: /run/hospital-tls
     volumes:
       - ./backend/runtime:/app/runtime
-      - ${PPRL_CERT_DIR:-./certs/unified}/hospital1:/run/hospital-tls/hospital1:ro
-      - ${PPRL_CERT_DIR:-./certs/unified}/hospital2:/run/hospital-tls/hospital2:ro
-      - ${PPRL_CERT_DIR:-./certs/unified}/hospital3:/run/hospital-tls/hospital3:ro
+      - ${PPRL_CERT_DIR:-./certs/unified}/hospital${HOSPITAL_ID:?Set numeric hospital ID}:/run/hospital-tls/hospital${HOSPITAL_ID:?Set numeric hospital ID}:ro
     expose:
       - "8000"
     restart: unless-stopped

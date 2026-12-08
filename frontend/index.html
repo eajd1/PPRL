@@ -4,7 +4,7 @@
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hospital PPRL · Token workspace</title>
   <meta name="description" content="Prepare hospital CSV files, generate protected tokens and review your results locally.">
-  <link rel="stylesheet" href="/styles.css"><script src="/app.js" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=delivery-history-1"><script src="/app.js?v=delivery-history-1" defer></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -20,11 +20,42 @@
       <div class="privacy-note"><span class="shield" aria-hidden="true">◇</span><div><strong>Your identifiers stay within this hospital workspace.</strong><p>Cleaning, combinations and token generation run on the local backend. Send to broker shares protected tokens. Information requests and notes are also relayed through the broker.</p></div><span class="note-label">LOCAL PROCESSING</span></div>
       <section class="panel information-panel" aria-labelledby="informationHeading">
         <div class="panel-title"><h2 id="informationHeading">Get information for a patient ID</h2></div>
-        <p>Request a note from hospitals linked to your local patient record.</p>
-        <form id="informationSearch"><label for="informationPatient">Local patient ID</label> <input id="informationPatient" maxlength="200" required> <button class="button primary" type="submit">Search</button></form>
+        <p>Search saved patient details, check linked hospitals and view request status.</p>
+        <form id="informationSearch"><label for="informationPatient">Local patient ID</label> <input id="informationPatient" maxlength="200" autocomplete="off" required> <button id="localPatientSearchButton" class="button primary" type="submit">Search</button></form>
+        <p id="localPatientStatus" class="result-details" role="status"></p>
+        <p id="localPatientError" class="error-text" role="alert"></p>
+        <div id="localPatientResult" class="local-patient-result" hidden>
+          <h3 id="localPatientTitle"></h3>
+          <p id="localPatientDetailsStatus" class="result-details"></p>
+          <dl id="localPatientDetails" class="patient-detail-grid"></dl>
+          <h3>Linkage and requests</h3>
+          <p id="localPatientLinkageStatus" class="result-details" role="status"></p>
+          <div id="localPatientLinkageRequests"></div>
+          <h3>Saved visits</h3>
+          <p class="result-details">Cleaned observations from uploaded files. These may contain values that differ from the confirmed patient details.</p>
+          <div id="localPatientVisits"></div>
+          <div class="patient-pagination">
+            <span id="localPatientVisitPage" class="result-details"></span>
+            <button id="localPatientPrevious" class="button secondary" type="button">Previous</button>
+            <button id="localPatientNext" class="button secondary" type="button">Next</button>
+          </div>
+          <button id="localPatientRequest" class="button primary" type="button">Request information from linked hospitals</button>
+          <p id="localPatientRequestStatus" class="result-details" role="status"></p>
+        </div>
         <p id="informationError" class="error-text" role="alert"></p>
-        <h3>Incoming requests</h3><div id="informationIncoming" aria-live="polite"></div>
-        <h3>Sent requests</h3><div id="informationOutgoing" aria-live="polite"></div>
+        <p id="informationNotice" class="result-details" role="status"></p>
+        <p id="informationDeliveryError" class="error-text" role="alert"></p>
+        <div class="information-tabs" role="group" aria-label="Information request folders">
+          <button id="informationIncomingTab" class="button primary" type="button" aria-pressed="true">Incoming</button>
+          <button id="informationOutgoingTab" class="button secondary" type="button" aria-pressed="false">Sent requests</button>
+          <button id="informationReceivedTab" class="button secondary" type="button" aria-pressed="false">Received responses</button>
+        </div>
+        <div id="informationIncomingPanel"><h3>Incoming requests</h3><label class="response-choice"><input id="informationIncludeCompleted" type="checkbox"> Include completed requests and sent-response history</label><div id="informationIncoming" aria-live="polite"></div></div>
+        <div id="informationOutgoingPanel" hidden><h3>Sent requests</h3><div id="informationOutgoing" aria-live="polite"></div></div>
+        <div id="informationReceivedPanel" hidden><h3>Received responses</h3><div id="informationReceived" aria-live="polite"></div></div>
+        <div class="patient-pagination"><span id="informationPage" class="result-details"></span>
+          <button id="informationPrevious" class="button secondary" type="button">Previous</button>
+          <button id="informationNext" class="button secondary" type="button">Next</button></div>
       </section>
       <div class="upload-layout">
         <section class="panel upload-panel" aria-labelledby="uploadHeading">
@@ -46,6 +77,12 @@
       <footer class="page-footer"><span>Hospital PPRL · Preprocessing & tokenisation</span><span>Multi-hospital uploads simulate separate nodes in this prototype.</span></footer>
     </main>
   </div>
+  <dialog id="informationReviewDialog" aria-labelledby="informationReviewTitle">
+    <div class="dialog-header"><h2 id="informationReviewTitle">Review information request</h2><button id="informationReviewClose" type="button" class="icon-button" aria-label="Close review">×</button></div>
+    <div id="informationReviewContent" class="information-review-content"></div>
+    <p id="informationReviewError" class="error-text" role="alert"></p>
+    <div class="dialog-footer"><button id="informationReviewCancel" class="button secondary" type="button">Cancel</button><button id="informationReviewSend" class="button primary" type="button">Send selected details</button></div>
+  </dialog>
   <dialog id="informationDialog" aria-labelledby="informationDialogTitle"><div class="dialog-header"><h2 id="informationDialogTitle">New patient information request</h2><button id="informationDialogClose" type="button" class="icon-button" aria-label="Close notification">?</button></div><div id="informationDialogList"></div><p>Enter your response in Incoming requests.</p><button id="informationDialogView" type="button" class="button primary">View requests</button></dialog>
   <dialog id="previewDialog" aria-labelledby="previewTitle"><div class="dialog-header"><div><span class="eyebrow">TOKEN FILE PREVIEW</span><h2 id="previewTitle">Tokenised records</h2><p id="previewMeta"></p></div><button id="closePreview" type="button" class="icon-button" aria-label="Close token preview">×</button></div><div class="preview-note">Blank tokens indicate incomplete combinations. The full token values are available here and in the CSV download.</div><div id="previewError" class="error-text" role="alert" hidden></div><div id="previewTable" class="table-scroll" aria-live="polite"></div><div class="dialog-footer"><span id="previewPage"></span><div class="pagination"><button id="previousPage" type="button" class="button secondary">Previous</button><button id="nextPage" type="button" class="button secondary">Next</button><a id="previewDownload" class="button primary">Download CSV ↓</a></div></div></dialog>
   <dialog id="reviewDialog" aria-labelledby="reviewTitle">
