@@ -1,6 +1,59 @@
-# Use together with compose.yaml for a broker-only deployment.
+# Broker-only deployment; hospital instances use compose.local-hospitals.yaml.
 services:
-  backend:
-    profiles: [hospital]
-  frontend:
-    profiles: [hospital]
+  postgres:
+    networks: [broker-private]
+    image: postgres:17-alpine
+    env_file:
+      - .env.postgres
+    volumes:
+      - pprl-broker-db:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  broker:
+    networks: [broker-private]
+    build:
+      context: .
+      dockerfile: backend/Broker.Dockerfile
+    env_file:
+      - .env.broker
+    environment:
+      BROKER_CERTIFICATE_ALLOWLIST: /run/tls/allowlist.json
+    volumes:
+      - ${PPRL_CERT_DIR:-./certs/unified}/broker/allowlist.json:/run/tls/allowlist.json:ro
+      - broker-socket:/run/pprl
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('/run/pprl/broker.sock'); s.sendall(b'GET /api/health HTTP/1.0'+bytes([13,10])+b'Host: localhost'+bytes([13,10,13,10])); assert b' 200 ' in s.recv(1024)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+  broker-proxy:
+    image: nginx:1.28-alpine
+    ports:
+      - "${BROKER_BIND_IP:-127.0.0.1}:${BROKER_PORT:-8443}:8443"
+      - "${DASHBOARD_BIND_IP:-127.0.0.1}:${DASHBOARD_PORT:-9443}:9443"
+    volumes:
+      - ./broker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./broker/proxy-hospital.conf:/etc/nginx/proxy-hospital.conf:ro
+      - ./broker/proxy-operator.conf:/etc/nginx/proxy-operator.conf:ro
+      - ${PPRL_CERT_DIR:-./certs/unified}/broker:/run/tls:ro
+      - broker-socket:/run/pprl:ro
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  pprl-broker-db:
+  broker-socket:
+networks:
+  default: {}
+  broker-private:
+    internal: true

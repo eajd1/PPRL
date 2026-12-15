@@ -14,7 +14,7 @@ services:
         aliases: [hospital-backend]
       hospital-private: {}
     environment:
-      HOSPITAL_ID: ${HOSPITAL_ID:?Set numeric hospital ID}
+      # HOSPITAL_ID: ${HOSPITAL_ID:?Set numeric hospital ID}
       PPRL_RUNTIME_DIR: /app/runtime
       PPRL_BROKER_URL: https://broker-proxy:8443
       PPRL_TLS_DIR: /run/hospital-tls

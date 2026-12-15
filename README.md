@@ -46,6 +46,77 @@ docker compose up --build -d
 
 ## Hospital database
 
+### Requesting specific information
+
+After finding a local patient, select **Request information from linked
+hospitals**. Choose the personal fields and clinical categories you need, then
+select **Send request**. At least one choice is required; **Cancel** sends
+nothing. New requests for the same patient remain separate.
+
+Clinical choices are visit dates, admission dates, discharge dates, diagnosis /
+diagnosis codes, treatment, notes and other uploaded visit fields. Choose **Other
+uploaded visit fields** only when additional columns beyond those named
+categories are needed. Personal details are separate choices.
+
+The incoming list and response review show the requested details. Responders
+still explicitly select which available personal fields and visits to share, or
+decline. For new requests, preview and response construction are limited to the
+requested fields. Selecting a visit sends only its requested clinical columns;
+it does not include the rest of that visit. An additional note is offered only
+when notes were requested. Unavailable visit selections are disabled. The
+requester checks received content against its original request before saving
+or acknowledging it. Responses remain encrypted through the existing delivery
+process, and saved responses retain the requested-detail selection.
+
+Broker migration `0005_information_scope` adds one nullable JSON column to
+`information_requests`. It stores field names, not patient values. Existing
+requests retain NULL and remain available through the previous manual review
+flow; the interface labels them as older requests with no recorded selection.
+New request creation requires this body shape:
+
+```json
+{
+  "patient_id": "038",
+  "requested_details": {
+    "fields": ["first_name"],
+    "clinical_fields": ["diagnosis", "treatment"]
+  }
+}
+```
+
+This applies to both hospital `POST /api/information-requests` and broker
+`POST /api/v1/information-requests`. Link lookup still accepts only `patient_id`.
+Update API callers that create requests along with the frontend.
+
+The broker uses `compose.broker.yaml` on its own. It has no hospital settings
+and does not require `HOSPITAL_ID`. Keep `-p pprl` to reuse the existing broker
+database, socket volume and `pprl_default` network. Hospital instances continue
+to use `compose.local-hospitals.yaml` and their separate environment files.
+
+Update the broker and all hospital backends/frontends together before using new
+requests. For the existing three-hospital setup, run from the project root:
+
+```powershell
+docker build -t pprl-backend -f backend/Dockerfile .
+docker build -t pprl-frontend -f frontend/Dockerfile .
+foreach ($site in 1..3) {
+    docker compose --env-file ".env.local-hospital$site" -p "hospital$site" -f compose.local-hospitals.yaml stop backend frontend
+}
+docker compose -p pprl -f compose.broker.yaml up -d --build broker
+if ($LASTEXITCODE -ne 0) { throw "Broker update failed. Check its logs before restarting the hospitals." }
+foreach ($site in 1..3) {
+    docker compose --env-file ".env.local-hospital$site" -p "hospital$site" -f compose.local-hospitals.yaml up -d --force-recreate backend frontend
+    if ($LASTEXITCODE -ne 0) { break }
+}
+```
+
+The broker applies its migration on startup. Keep the existing database volumes,
+credentials and encryption-key bundles. No new environment file is needed.
+Refresh each hospital page with Ctrl + F5. The notification close button now
+shows **×** and retains its close action.
+
+### Saved hospital records
+
 Run `python scripts/configure_hospital_database.py` before starting this version,
 including when updating an existing installation. It creates `.env.hospital-db`
 and `.env.hospital-postgres` with separate application and administrator passwords.
@@ -294,7 +365,7 @@ volume reset. For the separate-hospital setup:
 ```powershell
 docker build -t pprl-backend -f backend/Dockerfile .
 docker build -t pprl-frontend -f frontend/Dockerfile .
-docker compose -p pprl -f compose.yaml -f compose.broker.yaml up -d --build broker
+docker compose -p pprl -f compose.broker.yaml up -d --build broker
 foreach ($site in 1..3) {
     docker compose --env-file ".env.local-hospital$site" -p "hospital$site" -f compose.local-hospitals.yaml up -d --force-recreate backend frontend
     if ($LASTEXITCODE -ne 0) { break }

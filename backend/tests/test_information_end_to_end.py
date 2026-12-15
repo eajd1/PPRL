@@ -82,7 +82,8 @@ def hospitals(exchange, tmp_path, monkeypatch):
 
 
 def approve(call):
-    response = call('1', 'POST', '/api/information-requests', {'patient_id': 'patient-1'})
+    response = call('1', 'POST', '/api/information-requests', {'patient_id': 'patient-1',
+        'requested_details': {'fields': [], 'clinical_fields': ['diagnosis', 'note']}})
     assert response.status_code == 201, response.text
     rid = response.json()['id']
     info = call('2', 'GET', f'/api/information-requests/{rid}/preview')

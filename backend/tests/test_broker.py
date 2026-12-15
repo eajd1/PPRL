@@ -445,8 +445,9 @@ def test_information_requests_are_routed_and_scoped(client):
         process(client)
     headers = lambda site: {"Authorization": f"Bearer hospital-{site}"}
     url = "/api/v1/information-requests"
-    assert client.post(url, headers=headers("1"), json={"patient_id": "two"}).status_code == 404
-    created = client.post(url, headers=headers("1"), json={"patient_id": "one"})
+    scope = {"fields": [], "clinical_fields": ["note"]}
+    assert client.post(url, headers=headers("1"), json={"patient_id": "two", "requested_details": scope}).status_code == 404
+    created = client.post(url, headers=headers("1"), json={"patient_id": "one", "requested_details": scope})
     assert created.status_code == 201 and created.json()["recipient_count"] == 2
     rid = created.json()["id"]
     for site, pid in [("2", "two"), ("3", "three")]:
@@ -458,7 +459,7 @@ def test_information_requests_are_routed_and_scoped(client):
     assert client.post(f"{url}/{rid}/response", headers=headers("2"), json={**envelope, "ciphertext": "changed"}).status_code == 409
     assert client.get(url, headers=headers("3")).json()["deliveries"] == []
     deliveries = client.get(url, headers=headers("1")).json()["deliveries"]
-    assert deliveries == [{"request_id": rid, "site_id": "2", "patient_id": "one", **envelope}]
+    assert deliveries == [{"request_id": rid, "site_id": "2", "patient_id": "one", "requested_details": scope, **envelope}]
     assert client.post(f"{url}/{rid}/ack/2", headers=headers("3")).status_code == 404
     assert client.post(f"{url}/{rid}/ack/2", headers=headers("1")).status_code == 200
     assert client.get(url, headers=headers("1")).json()["deliveries"] == []

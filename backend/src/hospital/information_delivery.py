@@ -28,6 +28,7 @@ def receive(data, site, runtime, store, broker_request, save):
                 envelope = {key: delivery[key] for key in ('algorithm', 'encrypted_key', 'nonce', 'ciphertext')}
                 plain = information_crypto.decrypt_note(envelope, rid, sender, site)
                 content = information_response.decode_response(plain, rid, sender, site)
+                content = information_response.check_received_scope(content, delivery.get('requested_details'))
                 saved = {'request_id': rid, 'site_id': sender, 'patient_id': delivery['patient_id'], **content}
                 phase = 'save'
                 if target.exists() and json.loads(target.read_text(encoding='utf-8')) != saved:
@@ -41,7 +42,7 @@ def receive(data, site, runtime, store, broker_request, save):
                 broker_request(site, 'POST', f'/{rid}/ack/{sender}')
                 error_path.unlink(missing_ok=True)
         except (HTTPException, OSError, ValueError, KeyError, HospitalStorageError):
-            message = {'decrypt': 'Response could not be decrypted or validated. Check the hospital encryption-key bundles.',
+            message = {'decrypt': 'Response could not be decrypted or validated. Check the encryption keys and requested detail selection.',
                        'save': 'Response could not be saved locally. Check the hospital database and storage.',
                        'ack': 'Response saved locally; delivery acknowledgement is pending.'}[phase]
             error = {'request_id': rid, 'site_id': sender, 'message': message, 'phase': phase,

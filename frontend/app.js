@@ -509,6 +509,24 @@ const patientFieldNames = {
   date_of_birth: 'Date of birth', sex: 'Sex', postcode: 'Postcode', phone: 'Phone',
   email: 'Email', fake_medicare_id: 'Synthetic Medicare ID', private_healthcare: 'Private healthcare ID'
 };
+const clinicalRequestNames = {
+  visit_date: 'Visit dates', admission_date: 'Admission dates', discharge_date: 'Discharge dates',
+  diagnosis: 'Diagnosis / diagnosis codes', treatment: 'Treatment', note: 'Notes',
+  other_visit_fields: 'Other uploaded visit fields'
+};
+let informationDraft = null;
+function requestedDetailNames(scope) {
+  if (!scope) return [];
+  return [...(scope.fields || []).map(field => patientFieldNames[field] || field),
+    ...(scope.clinical_fields || []).map(field => clinicalRequestNames[field] || field)];
+}
+function appendRequestedDetails(container, scope) {
+  const box = el('div', 'requested-details');
+  box.append(el('strong', '', 'Requested details'));
+  box.append(el('p', '', scope ? requestedDetailNames(scope).join(', ')
+    : 'Older request: no requested-detail selection was recorded. Review what to share.'));
+  container.append(box);
+}
 function appendPatientDetail(container, field, value) {
   const item = el('div');
   item.append(el('dt', '', patientFieldNames[field] || field.replaceAll('_', ' ')),
@@ -516,6 +534,7 @@ function appendPatientDetail(container, field, value) {
   container.append(item);
 }
 function clearLocalPatient() {
+  if (informationDraft && !informationDraft.saving) $('informationRequestDialog').close();
   localPatientRequest++; localLinkRequest++;
   localPatient = null;
   $('localPatientResult').hidden = true;
@@ -617,21 +636,57 @@ $('localPatientPrevious').addEventListener('click', () => {
 $('localPatientNext').addEventListener('click', () => {
   if (localPatient) return loadLocalPatient(localPatient.local_patient_id, localPatient.offset + localVisitPageSize);
 });
-$('localPatientRequest').addEventListener('click', async () => {
-  const patient = localPatient;
-  if (!patient || informationBusy) return;
+$('localPatientRequest').addEventListener('click', () => {
+  if (!localPatient || informationBusy) return;
+  informationDraft = {patient: localPatient, fields: new Set(), clinical: new Set(), saving: false};
+  $('informationRequestPatient').textContent = `Your local patient ${localPatient.local_patient_id}`;
+  $('informationRequestError').textContent = '';
+  $('informationRequestSend').disabled = true;
+  for (const [containerId, labels, selected] of [
+    ['informationRequestFields', patientFieldNames, informationDraft.fields],
+    ['informationRequestClinical', clinicalRequestNames, informationDraft.clinical]
+  ]) {
+    const container = $(containerId); container.replaceChildren();
+    for (const [field, name] of Object.entries(labels)) {
+      const label = el('label', 'response-choice'), checkbox = el('input');
+      checkbox.type = 'checkbox'; checkbox.value = field;
+      checkbox.addEventListener('change', () => {
+        checkbox.checked ? selected.add(field) : selected.delete(field);
+        $('informationRequestSend').disabled = !informationDraft || informationDraft.saving
+          || (!informationDraft.fields.size && !informationDraft.clinical.size);
+      });
+      label.append(checkbox, el('span', '', name)); container.append(label);
+    }
+  }
+  $('informationRequestDialog').showModal();
+});
+function closeInformationDraft() { if (!informationDraft?.saving) $('informationRequestDialog').close(); }
+$('informationRequestClose').addEventListener('click', closeInformationDraft);
+$('informationRequestCancel').addEventListener('click', closeInformationDraft);
+$('informationRequestDialog').addEventListener('cancel', event => { if (informationDraft?.saving) event.preventDefault(); });
+$('informationRequestDialog').addEventListener('close', () => { informationDraft = null; });
+$('informationRequestSend').addEventListener('click', async () => {
+  const draft = informationDraft;
+  if (!draft || draft.saving || (!draft.fields.size && !draft.clinical.size) || informationBusy) return;
+  const patient = draft.patient;
   let sent = false;
+  draft.saving = true; $('informationRequestSend').disabled = true; $('informationRequestError').textContent = '';
   informationBusy = true; $('localPatientRequest').disabled = true;
   $('localPatientRequestStatus').textContent = 'Sending information request…';
   try {
-    const created = await informationPost('/api/information-requests', {patient_id: patient.local_patient_id});
+    const created = await informationPost('/api/information-requests', {patient_id: patient.local_patient_id,
+      requested_details: {fields: [...draft.fields], clinical_fields: [...draft.clinical]}});
     sent = true;
+    draft.saving = false; $('informationRequestDialog').close();
     if (localPatient === patient) $('localPatientRequestStatus').textContent = created.recipient_count === 0
       ? 'No linked records at other hospitals. No information requests were sent.'
       : 'Request sent. Waiting for the linked hospitals to respond.';
   } catch (error) {
+    if (informationDraft === draft) $('informationRequestError').textContent = error.message;
     if (localPatient === patient) $('localPatientRequestStatus').textContent = error.message;
   } finally {
+    draft.saving = false;
+    if (informationDraft === draft) $('informationRequestSend').disabled = false;
     informationBusy = false;
     if (localPatient === patient) $('localPatientRequest').disabled = false;
   }
@@ -687,7 +742,9 @@ function renderInformationList(folder, items) {
     const row = el('tr');
     const time = el('td', '', new Date(item.created_at || item.recorded_at).toLocaleString());
     time.append(el('small', 'file-meta', ` · Request ${String(item.request_id || item.id).slice(0, 8)}`));
-    row.append(time, el('td', '', item.patient_id || item.local_patient_id));
+    const patientCell = el('td', '', item.patient_id || item.local_patient_id);
+    if (item.requested_details) patientCell.append(el('p', 'result-details', 'Requested: ' + requestedDetailNames(item.requested_details).join(', ')));
+    row.append(time, patientCell);
     const actions = el('td', 'request-actions');
     if (folder === 'received') {
       row.append(el('td', '', `From Hospital ${item.peer_site} · Received`));
@@ -786,9 +843,11 @@ async function loadResponsePreview() {
     if (review !== responseReview || request !== responseReviewRequest) return;
     if (review.revision && review.revision !== data.revision) throw new Error('Patient details changed. Close and reopen this review.');
     review.revision = data.revision;
-    content.replaceChildren(el('p', 'result-details', 'Select the information to share. Only selected personal details and the clinical fields of selected visits will be sent.'));
+    review.requestedDetails = data.requested_details ?? data.request?.requested_details ?? null;
+    content.replaceChildren(); appendRequestedDetails(content, review.requestedDetails);
+    content.append(el('p', 'result-details', 'Choose what to share. Only requested fields from the selected visits and personal details will be sent. You can decline the request.'));
     content.append(el('p', 'result-details', `Request ${review.item.id} · ${review.item.created_at ? new Date(review.item.created_at).toLocaleString() : ''}`));
-    if (data.details) {
+    if (data.details && Object.keys(data.details).length) {
       content.append(el('h3', '', 'Personal details (optional)'));
       const details = el('div', 'response-choices');
       for (const [field, value] of Object.entries(data.details)) {
@@ -797,23 +856,31 @@ async function loadResponsePreview() {
         label.append(checkbox, el('span', '', `${patientFieldNames[field] || field}: ${value || '—'}`)); details.append(label);
       }
       content.append(details);
-    } else content.append(el('p', '', 'Personal details are awaiting local review.'));
-    content.append(el('h3', '', 'Clinical visits'));
-    for (const visit of data.visits) {
+    } else if (!review.requestedDetails || review.requestedDetails.fields.length)
+      content.append(el('p', '', 'Requested personal details are awaiting local review or are unavailable.'));
+    const clinicalRequested = !review.requestedDetails || review.requestedDetails.clinical_fields.length > 0;
+    if (clinicalRequested) content.append(el('h3', '', 'Clinical visits'));
+    for (const [index, visit] of (clinicalRequested ? data.visits : []).entries()) {
       const box = el('div', 'response-visit'), label = el('label', 'response-choice'), checkbox = el('input');
       checkbox.type = 'checkbox'; checkbox.checked = review.visits.has(visit.id);
+      checkbox.disabled = !Object.values(visit.fields).some(value => typeof value === 'string' && value.trim());
       checkbox.addEventListener('change', () => { checkbox.checked ? review.visits.add(visit.id) : review.visits.delete(visit.id); updateResponseSelection(); });
-      label.append(checkbox, el('span', '', `Share visit ${visit.fields.visit_date || ''}`)); box.append(label);
+      label.append(checkbox, el('span', '', `Share visit ${data.offset + index + 1}${visit.fields.visit_date ? ' · ' + visit.fields.visit_date : ''}`)); box.append(label);
+      if (checkbox.disabled) box.append(el('p', 'result-details', 'This visit has no populated requested details.'));
       responseFields(box, visit.fields); content.append(box);
     }
-    const paging = el('div', 'patient-pagination');
-    paging.append(el('span', '', `${data.visit_total ? data.offset + 1 : 0}–${data.offset + data.visits.length} of ${data.visit_total} visits`));
-    const previous = requestButton('Previous visits', () => { review.offset = Math.max(0, review.offset - 20); return loadResponsePreview(); }); previous.disabled = review.offset === 0;
-    const next = requestButton('Next visits', () => { review.offset += 20; return loadResponsePreview(); }); next.disabled = review.offset + data.visits.length >= data.visit_total;
-    paging.append(previous, next); content.append(paging);
-    const noteLabel = el('label', 'response-note'); noteLabel.append(el('span', '', 'Additional note (optional)'));
-    const note = el('textarea'); note.maxLength = 2000; note.value = review.note;
-    note.addEventListener('input', () => { review.note = note.value; updateResponseSelection(); }); noteLabel.append(note); content.append(noteLabel);
+    if (clinicalRequested) {
+      const paging = el('div', 'patient-pagination');
+      paging.append(el('span', '', `${data.visit_total ? data.offset + 1 : 0}–${data.offset + data.visits.length} of ${data.visit_total} visits`));
+      const previous = requestButton('Previous visits', () => { review.offset = Math.max(0, review.offset - 20); return loadResponsePreview(); }); previous.disabled = review.offset === 0;
+      const next = requestButton('Next visits', () => { review.offset += 20; return loadResponsePreview(); }); next.disabled = review.offset + data.visits.length >= data.visit_total;
+      paging.append(previous, next); content.append(paging);
+    }
+    if (!review.requestedDetails || review.requestedDetails.clinical_fields.includes('note')) {
+      const noteLabel = el('label', 'response-note'); noteLabel.append(el('span', '', 'Additional note (optional)'));
+      const note = el('textarea'); note.maxLength = 2000; note.value = review.note;
+      note.addEventListener('input', () => { review.note = note.value; updateResponseSelection(); }); noteLabel.append(note); content.append(noteLabel);
+    }
     const summary = el('p', 'result-details'); review.summary = summary; content.append(summary);
     $('informationReviewError').textContent = ''; updateResponseSelection();
   } catch (error) { if (review === responseReview && request === responseReviewRequest) $('informationReviewError').textContent = error.message; }
@@ -826,10 +893,12 @@ function updateResponseSelection() {
 }
 function openDeclineReview(item) {
   beginInformationDialog('Decline information request', {mode: 'decline', item, saving: false});
+  appendRequestedDetails($('informationReviewContent'), item.requested_details);
   $('informationReviewContent').append(el('p', '', `Decline Hospital ${item.requester_site}’s request for your patient ${item.patient_id}? No patient details will be sent. The requester will see Declined.`));
   $('informationReviewSend').textContent = 'Decline request'; $('informationReviewSend').disabled = false;
 }
-function renderSavedResponse(content, response) {
+function renderSavedResponse(content, response, includeRequest = true) {
+  if (includeRequest && response.requested_details) appendRequestedDetails(content, response.requested_details);
   if (response.prepared_at) content.append(el('p', 'result-details', `Details prepared ${new Date(response.prepared_at).toLocaleString()}`));
   responseFields(content, response.details);
   for (const [index, visit] of (response.visits || []).entries()) {
@@ -858,7 +927,8 @@ async function openCompletedIncoming(item) {
     const data = await getJson(`/api/information-requests/${item.id}`);
     if (review !== responseReview) return;
     $('informationReviewContent').append(el('p', '', `Request from Hospital ${data.requester_site} · ${data.status}`));
-    if (data.sent_response) renderSavedResponse($('informationReviewContent'), data.sent_response.payload);
+    appendRequestedDetails($('informationReviewContent'), data.requested_details);
+    if (data.sent_response) renderSavedResponse($('informationReviewContent'), data.sent_response.payload, false);
     else $('informationReviewContent').append(el('p', '', 'A sent-detail copy is not available for this older request.'));
   } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }
 }
@@ -874,10 +944,11 @@ async function loadSentResponse(review) {
     const fingerprint = JSON.stringify(data); if (review.fingerprint === fingerprint) return; review.fingerprint = fingerprint;
     const content = $('informationReviewContent'); content.replaceChildren();
     content.append(el('p', 'result-details', `Requested ${new Date(data.created_at).toLocaleString()}`));
+    appendRequestedDetails(content, data.requested_details);
     if (!data.recipients.length) content.append(el('p', '', 'No linked records at other hospitals.'));
     for (const recipient of data.recipients) {
       content.append(el('h3', '', `Hospital ${recipient.site_id} · ${recipient.status}`));
-      if (recipient.response) renderSavedResponse(content, recipient.response);
+      if (recipient.response) renderSavedResponse(content, recipient.response, false);
       else content.append(el('p', 'result-details', recipient.delivery_error || (recipient.status === 'declined' ? 'This hospital declined the request.' : 'Waiting for this hospital’s response.')));
     }
   } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }

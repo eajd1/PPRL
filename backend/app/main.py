@@ -18,6 +18,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Upload
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from src.hospital import pipeline, broker_client, cleaning, information_crypto, information_response, information_delivery, database
+from src.information_scope import RequestedDetails
 
 RUNTIME = Path(os.environ.get("PPRL_RUNTIME_DIR", Path(__file__).resolve().parents[1] / "runtime")).resolve()
 MAX_FILES = 20
@@ -554,6 +555,10 @@ class PatientInformationSearch(BaseModel):
     patient_id: StrictStr = Field(min_length=1, max_length=200)
 
 
+class PatientInformationCreate(PatientInformationSearch):
+    requested_details: RequestedDetails
+
+
 class PatientInformationNote(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     note: StrictStr
@@ -590,7 +595,7 @@ def information_requests(incoming_offset: int = Query(0, ge=0), outgoing_offset:
 
 
 @app.post("/api/information-requests", status_code=201)
-def create_information_request(body: PatientInformationSearch):
+def create_information_request(body: PatientInformationCreate):
     return broker_client.information_request(information_site(), "POST", "", body.model_dump())
 
 
@@ -614,10 +619,16 @@ def respond_information_request(request_id: uuid.UUID, body: PatientInformationN
                 raise HTTPException(409, "A response is already pending")
         else:
             request = incoming_information(request_id, site)
+            scope = information_response.request_scope(request.get('requested_details'))
+            if scope is not None and 'note' not in scope['clinical_fields']:
+                raise HTTPException(422, 'A note was not requested. Use the selected-details response.')
+            text = note if scope is None else information_response.build_response(
+                {'details': None, 'revision': '', 'visit_ids': [], 'visits': []}, [], [], '', note,
+                str(request_id), site, str(request['requester_site']), now(), scope)
             archive_information_response(site, "sent", request_id, request["requester_site"], request["patient_id"],
-                                         {"note": note}, "queued", digest)
+                                         {"note": note} if scope is None else json.loads(text), "queued", digest)
             save_information(path, {"request_id": str(request_id), "note_digest": digest,
-                "envelope": information_crypto.encrypt_note(note, str(request_id), site, str(request["requester_site"]))})
+                "envelope": information_crypto.encrypt_note(text, str(request_id), site, str(request["requester_site"]))})
         retry_information_responses()
     return {"status": "pending"}
 
@@ -689,7 +700,7 @@ def preview_information_response(request_id: uuid.UUID, offset: int = Query(0, g
     site = information_site()
     request = incoming_information(request_id, site)
     patient = response_patient(site, request["patient_id"], offset=offset, limit=limit)
-    return {"request": request, **information_response.preview(patient)}
+    return {"request": request, **information_response.preview(patient, request.get('requested_details'))}
 
 
 @app.post("/api/information-requests/{request_id}/selected-response")
@@ -713,7 +724,7 @@ def send_selected_information(request_id: uuid.UUID, body: PatientInformationSel
             else:
                 patient = response_patient(site, request["patient_id"])
                 text = information_response.build_response(patient, body.fields, body.visit_ids, body.revision,
-                    body.note, request_id, site, str(request["requester_site"]), now())
+                    body.note, request_id, site, str(request["requester_site"]), now(), request.get('requested_details'))
                 archive_information_response(site, "sent", request_id, request["requester_site"], request["patient_id"],
                                              json.loads(text), "queued", selection_digest)
             try:

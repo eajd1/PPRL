@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import (BigInteger, Boolean, Column, DateTime, ForeignKey, Index,
-                        Integer, String, Text, UniqueConstraint)
+                        Integer, JSON, String, Text, UniqueConstraint)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import declarative_base
 
@@ -148,6 +148,8 @@ class InformationRequest(Base):
     requester_site = Column(ForeignKey("hospitals.id"), nullable=False, index=True)
     requester_patient_id = Column(String(200), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    # NULL identifies requests created before field selection was introduced.
+    requested_details = Column(JSON, nullable=True)
 
 
 class InformationRecipient(Base):

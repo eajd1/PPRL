@@ -4,7 +4,7 @@
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hospital PPRL · Token workspace</title>
   <meta name="description" content="Prepare hospital CSV files, generate protected tokens and review your results locally.">
-  <link rel="stylesheet" href="/styles.css?v=delivery-history-1"><script src="/app.js?v=delivery-history-1" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=request-details-1"><script src="/app.js?v=request-details-1" defer></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -83,7 +83,18 @@
     <p id="informationReviewError" class="error-text" role="alert"></p>
     <div class="dialog-footer"><button id="informationReviewCancel" class="button secondary" type="button">Cancel</button><button id="informationReviewSend" class="button primary" type="button">Send selected details</button></div>
   </dialog>
-  <dialog id="informationDialog" aria-labelledby="informationDialogTitle"><div class="dialog-header"><h2 id="informationDialogTitle">New patient information request</h2><button id="informationDialogClose" type="button" class="icon-button" aria-label="Close notification">?</button></div><div id="informationDialogList"></div><p>Enter your response in Incoming requests.</p><button id="informationDialogView" type="button" class="button primary">View requests</button></dialog>
+  <dialog id="informationDialog" aria-labelledby="informationDialogTitle"><div class="dialog-header"><h2 id="informationDialogTitle">New patient information request</h2><button id="informationDialogClose" type="button" class="icon-button" aria-label="Close notification">×</button></div><div id="informationDialogList"></div><p>Review the requested details in Incoming requests.</p><button id="informationDialogView" type="button" class="button primary">View requests</button></dialog>
+  <dialog id="informationRequestDialog" aria-labelledby="informationRequestTitle">
+    <div class="dialog-header"><h2 id="informationRequestTitle">Choose details to request</h2><button id="informationRequestClose" type="button" class="icon-button" aria-label="Close request selection">×</button></div>
+    <div class="information-review-content">
+      <p id="informationRequestPatient"></p>
+      <p>Choose the details you need. Each linked hospital will review your request and decide what to share.</p>
+      <fieldset class="request-detail-group"><legend>Personal details</legend><div id="informationRequestFields" class="response-choices"></div></fieldset>
+      <fieldset class="request-detail-group"><legend>Clinical details</legend><div id="informationRequestClinical" class="response-choices"></div></fieldset>
+      <p id="informationRequestError" class="error-text" role="alert"></p>
+    </div>
+    <div class="dialog-footer"><button id="informationRequestCancel" type="button" class="button secondary">Cancel</button><button id="informationRequestSend" type="button" class="button primary" disabled>Send request</button></div>
+  </dialog>
   <dialog id="previewDialog" aria-labelledby="previewTitle"><div class="dialog-header"><div><span class="eyebrow">TOKEN FILE PREVIEW</span><h2 id="previewTitle">Tokenised records</h2><p id="previewMeta"></p></div><button id="closePreview" type="button" class="icon-button" aria-label="Close token preview">×</button></div><div class="preview-note">Blank tokens indicate incomplete combinations. The full token values are available here and in the CSV download.</div><div id="previewError" class="error-text" role="alert" hidden></div><div id="previewTable" class="table-scroll" aria-live="polite"></div><div class="dialog-footer"><span id="previewPage"></span><div class="pagination"><button id="previousPage" type="button" class="button secondary">Previous</button><button id="nextPage" type="button" class="button secondary">Next</button><a id="previewDownload" class="button primary">Download CSV ↓</a></div></div></dialog>
   <dialog id="reviewDialog" aria-labelledby="reviewTitle">
     <div class="dialog-header"><div><span class="eyebrow">HOSPITAL LOCAL REVIEW</span><h2 id="reviewTitle">Review patient details</h2><p id="reviewMeta"></p></div><button id="closeReview" class="icon-button" type="button" aria-label="Close consolidation review">×</button></div>

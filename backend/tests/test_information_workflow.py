@@ -45,7 +45,8 @@ def headers(site):
 
 
 def create(client):
-    response = client.post('/api/v1/information-requests', headers=headers('1'), json={'patient_id': 'patient-1'})
+    response = client.post('/api/v1/information-requests', headers=headers('1'), json={'patient_id': 'patient-1',
+        'requested_details': {'fields': [], 'clinical_fields': ['diagnosis', 'visit_date', 'note']}})
     assert response.status_code == 201, response.text
     return response.json()['id']
 

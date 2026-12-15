@@ -39,6 +39,7 @@ let incoming = [];
 let outgoing = [];
 let receivedHistory = [];
 let latestRequest = null;
+let previewScope = {fields:['first_name'],clinical_fields:['diagnosis']};
 const context = vm.createContext({
   document: { getElementById: id => { assert.ok(elements[id], `Missing element ${id}`); return elements[id]; },
     createElement: tag => new Element(tag), querySelector() { return null; } },
@@ -61,13 +62,14 @@ const context = vm.createContext({
         linked_hospitals: ['1','3'], latest_request: body.patient_id === '038' ? latestRequest : null});
     }
     if (url === '/api/information-requests') {
-      latestRequest = {id:'request-id', created_at:'2026-12-08T01:00:00Z', recipients:[{site_id:'1',status:'waiting'},{site_id:'3',status:'waiting'}]};
+      latestRequest = {id:'request-id', created_at:'2026-12-08T01:00:00Z', requested_details: body.requested_details, recipients:[{site_id:'1',status:'waiting'},{site_id:'3',status:'waiting'}]};
       return response({id: 'request-id'});
     }
     if (url === '/api/information-requests/sent-request') return response({created_at: '2026-12-08T01:00:00Z', recipients: [
       {site_id: '2', status: 'received', response: {prepared_at: '2026-12-08T02:00:00Z', details: {first_name: 'Snapshot name'},
         visits: [{diagnosis_code: 'D1'}], note: '<script>plain text</script>'}}]});
-    if (url.includes('/preview?')) return response({details: {first_name: 'Private name'}, revision: 'a'.repeat(64),
+    if (url.includes('/preview?')) return response({details: !previewScope || previewScope.fields.includes('first_name') ? {first_name: 'Private name'} : {}, revision: 'a'.repeat(64),
+      requested_details: previewScope,
       visits: [{id: 'visit-1', fields: {diagnosis_code: 'D1'}}], visit_total: 1, offset: 0});
     if (url.endsWith('/selected-response')) return response({status: 'pending'});
     if (url.endsWith('/decline')) { incoming = []; return response({status: 'declined'}); }
@@ -103,8 +105,22 @@ const brokerPosts = () => requests.filter(r => r.url === '/api/information-reque
   await elements.localPatientPrevious.fire('click');
   assert.equal(lastLookup().body.offset, 0);
   await elements.localPatientRequest.fire('click');
+  assert.equal(elements.informationRequestDialog.open, true);
+  assert.equal(elements.informationRequestSend.disabled, true, 'Nothing is requested by default');
+  await elements.informationRequestSend.fire('click');
+  assert.equal(brokerPosts().length, 0, 'Opening selection must not create a request');
+  await elements.informationRequestCancel.fire('click');
+  assert.equal(elements.informationRequestDialog.open, false);
+  assert.equal(brokerPosts().length, 0, 'Cancel does not send a request');
+  await elements.localPatientRequest.fire('click');
+  const requestChoice = elements.informationRequestClinical.querySelectorAll('input').find(input => input.value === 'diagnosis');
+  requestChoice.checked = true; await requestChoice.fire('change');
+  assert.equal(elements.informationRequestSend.disabled, false);
+  await elements.informationRequestSend.fire('click');
   assert.equal(brokerPosts().length, 1);
   assert.equal(brokerPosts()[0].body.patient_id, '038');
+  assert.deepEqual(brokerPosts()[0].body.requested_details, {fields: [], clinical_fields: ['diagnosis']});
+  assert.equal(elements.informationRequestDialog.open, false);
   assert.ok(elements.localPatientLinkageRequests.querySelectorAll('p').some(p => /Waiting for approval/.test(p.textContent)));
   elements.informationPatient.value = 'missing'; await elements.informationPatient.fire('input');
   assert.equal(elements.localPatientResult.hidden, true);
@@ -132,6 +148,8 @@ const brokerPosts = () => requests.filter(r => r.url === '/api/information-reque
   await elements.informationIncoming.querySelectorAll('button')[0].fire('click');
   assert.equal(elements.informationReviewDialog.open, true);
   assert.equal(elements.informationReviewSend.disabled, true, 'No information selected implicitly');
+  assert.equal(elements.informationReviewContent.querySelectorAll('textarea').length, 0, 'A note was not requested');
+  assert.ok(elements.informationReviewContent.querySelectorAll('p').some(p => /First name, Diagnosis/.test(p.textContent)));
   assert.equal(brokerPosts().length, 1);
   await elements.informationReviewCancel.fire('click');
   assert.equal(elements.informationReviewDialog.open, false);
@@ -144,6 +162,21 @@ const brokerPosts = () => requests.filter(r => r.url === '/api/information-reque
   const sent = requests.find(r => r.url.endsWith('/selected-response')).body;
   assert.equal(sent.fields.length, 0); assert.deepEqual(sent.visit_ids, ['visit-1']);
   assert.equal('patient_id' in sent, false, 'Response patient is resolved by the backend');
+  previewScope = {fields:['first_name'],clinical_fields:[]};
+  await elements.informationIncoming.querySelectorAll('button')[0].fire('click');
+  assert.equal(elements.informationReviewContent.querySelectorAll('input').length, 1, 'Personal-only requests hide clinical visit choices');
+  assert.equal(elements.informationReviewContent.querySelectorAll('textarea').length, 0);
+  await elements.informationReviewCancel.fire('click');
+  previewScope = {fields:[],clinical_fields:['note']};
+  await elements.informationIncoming.querySelectorAll('button')[0].fire('click');
+  assert.equal(elements.informationReviewContent.querySelectorAll('textarea').length, 1, 'Requested notes allow an additional response note');
+  assert.ok(!elements.informationReviewContent.querySelectorAll('span').some(span => /Private name/.test(span.textContent)));
+  await elements.informationReviewCancel.fire('click');
+  previewScope = null;
+  await elements.informationIncoming.querySelectorAll('button')[0].fire('click');
+  assert.ok(elements.informationReviewContent.querySelectorAll('p').some(p => /Older request/.test(p.textContent)));
+  await elements.informationReviewCancel.fire('click');
+  previewScope = {fields:['first_name'],clinical_fields:['diagnosis']};
   await elements.informationIncomingTab.fire('click');
   incoming = Array.from({length:12}, (_,i) => ({id: 'request-'+i, patient_id: '038', requester_site: '1'}));
   await run('refreshInformation()');
@@ -203,5 +236,9 @@ const brokerPosts = () => requests.filter(r => r.url === '/api/information-reque
   await partialElements.informationIncomingTab.fire('click');
   assert.equal(partialElements.informationIncomingPanel.hidden, false);
 
-  console.log('Patient lookup UI passed: local search, hospital label, leading zeros, visit paging, explicit broker request, incoming patient lookup, text rendering, pending review, errors and stale replies.');
+  const closeMarkup = html.match(/<button id="informationDialogClose"[^>]*>([^<]+)<\/button>/);
+  assert.equal(closeMarkup[1], '×', 'Notification shows a close icon');
+  elements.informationDialog.showModal(); await elements.informationDialogClose.fire('click');
+  assert.equal(elements.informationDialog.open, false);
+  console.log('Patient lookup UI passed: local search, request selections, cancellation, responder choices, close icon, paging, history and stale replies.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

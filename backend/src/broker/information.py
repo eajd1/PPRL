@@ -8,11 +8,16 @@ from sqlalchemy import func, select
 
 from .auth import hospital_identity
 from .models import HospitalRecord, InformationRecipient, InformationRequest, Membership
+from src.information_scope import RequestedDetails
 
 
 class InformationSearch(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     patient_id: str = Field(min_length=1, max_length=200)
+
+
+class InformationCreate(InformationSearch):
+    requested_details: RequestedDetails
 
 
 class InformationEnvelope(BaseModel):
@@ -32,7 +37,8 @@ def register_routes(app, sessions, pending_notes, pending_lock):
         recipients = db.scalars(select(InformationRecipient).where(
             InformationRecipient.request_id == request.id).order_by(InformationRecipient.site_id))
         return {"id": request.id, "patient_id": request.requester_patient_id,
-                "created_at": request.created_at, "recipients": [recipient_view(r) for r in recipients]}
+                "created_at": request.created_at, "requested_details": request.requested_details,
+                "recipients": [recipient_view(r) for r in recipients]}
 
     def recipient_row(db, rid, site, lock=False):
         query = select(InformationRecipient).where(InformationRecipient.request_id == rid,
@@ -58,7 +64,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                     "linked_hospitals": hospitals, "latest_request": outgoing_view(db, latest) if latest else None}
 
     @app.post("/api/v1/information-requests", status_code=201)
-    def create(body: InformationSearch, site: str = Depends(hospital_identity)):
+    def create(body: InformationCreate, site: str = Depends(hospital_identity)):
         with sessions.begin() as db:
             patient = db.scalar(select(Membership.patient_id).join(HospitalRecord, Membership.record_id == HospitalRecord.id)
                 .where(HospitalRecord.site_id == site, HospitalRecord.local_patient_id == body.patient_id))
@@ -66,7 +72,8 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                 raise HTTPException(404, "No linked patient record found for this hospital")
             matches = db.scalars(select(HospitalRecord).join(Membership, Membership.record_id == HospitalRecord.id)
                 .where(Membership.patient_id == patient, HospitalRecord.site_id != site)).all()
-            request = InformationRequest(requester_site=site, requester_patient_id=body.patient_id)
+            request = InformationRequest(requester_site=site, requester_patient_id=body.patient_id,
+                                         requested_details=body.requested_details.model_dump())
             db.add(request)
             db.flush()
             for record in matches:
@@ -92,6 +99,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                 InformationRequest.created_at.desc(), InformationRequest.id).offset(outgoing_offset).limit(limit))]
             incoming = [{"id": r.request_id, "patient_id": r.local_patient_id,
                          "requester_site": req.requester_site, "created_at": req.created_at,
+                         "requested_details": req.requested_details,
                          "status": recipient_view(r)["status"]}
                 for r, req in db.execute(incoming_query.order_by(InformationRequest.created_at.desc(),
                     InformationRequest.id).offset(incoming_offset).limit(limit))]
@@ -109,7 +117,8 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                         envelope = pending_notes.get((str(req.id), r.site_id))
                         if envelope:
                             deliveries.append({"request_id": str(req.id), "site_id": r.site_id,
-                                               "patient_id": req.requester_patient_id, **envelope})
+                                               "patient_id": req.requester_patient_id,
+                                               "requested_details": req.requested_details, **envelope})
                         if len(deliveries) == 20:
                             break
             return {"outgoing": outgoing, "incoming": incoming, "deliveries": deliveries,
@@ -128,7 +137,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
             with pending_lock:
                 sending = (str(request_id), site) in pending_notes
             return {"id": req.id, "patient_id": recipient.local_patient_id, "requester_site": req.requester_site,
-                    "created_at": req.created_at, "direction": "incoming",
+                    "created_at": req.created_at, "direction": "incoming", "requested_details": req.requested_details,
                     "status": "sending" if sending else recipient_view(recipient)["status"]}
 
     @app.post("/api/v1/information-requests/{request_id}/response")

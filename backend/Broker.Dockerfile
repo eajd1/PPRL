@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /run/pprl && chown 10002:101 /run/pprl && chmod 770 /run/pprl
 COPY backend/src/broker ./src/broker
 COPY backend/src/__init__.py ./src/__init__.py
+COPY backend/src/information_scope.py ./src/information_scope.py
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./alembic.ini
 COPY --from=dashboard /build/dist /app/dashboard
