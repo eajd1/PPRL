@@ -48,8 +48,17 @@ def encrypt_note(note: str, request_id: str, sender_site: str, requester_site: s
     if len(note.encode("utf-8")) > MAX_RESPONSE_BYTES:
         raise ValueError("Selected information exceeds the response size limit")
     root = Path(os.environ.get("PPRL_TLS_DIR", "/run/hospital-tls"))
-    public_path = root / f"hospital{_site(sender_site)}" / "peers" / f"hospital{_site(requester_site)}.pub"
-    public_key = serialization.load_pem_public_key(public_path.read_bytes())
+    public_config = os.environ.get("PPRL_E2EE_PUBLIC_KEYS_FILE")
+    if public_config:
+        try:
+            entries = json.loads(Path(public_config).read_text(encoding="utf-8"))
+            pem = entries[f"hospital{_site(requester_site)}"]["public_key"]
+            public_key = serialization.load_pem_public_key(pem.encode("utf-8"))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            raise ValueError("Recipient encryption key is missing or invalid") from None
+    else:
+        public_path = root / f"hospital{_site(sender_site)}" / "peers" / f"hospital{_site(requester_site)}.pub"
+        public_key = serialization.load_pem_public_key(public_path.read_bytes())
     if not isinstance(public_key, rsa.RSAPublicKey) or public_key.key_size < 3072:
         raise ValueError("Recipient encryption key is invalid")
     content_key = AESGCM.generate_key(bit_length=256)
@@ -66,7 +75,8 @@ def decrypt_note(envelope: dict, request_id: str, sender_site: str, requester_si
     if envelope.get("algorithm") != ALGORITHM:
         raise ValueError("Unsupported encrypted note algorithm")
     root = Path(os.environ.get("PPRL_TLS_DIR", "/run/hospital-tls"))
-    private_path = root / f"hospital{_site(requester_site)}" / "encryption.key"
+    private_path = Path(os.environ.get("PPRL_E2EE_PRIVATE_KEY_FILE") or
+                        root / f"hospital{_site(requester_site)}" / "encryption.key")
     private_key = serialization.load_pem_private_key(private_path.read_bytes(), password=None)
     if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size < 3072:
         raise ValueError("Hospital encryption key is invalid")

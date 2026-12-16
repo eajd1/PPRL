@@ -1,0 +1,5 @@
+{
+  "hospital1": {"public_key": "<<PEM-formatted RSA public key>>"},
+  "hospital2": {"public_key": "<<PEM-formatted RSA public key>>"},
+  "hospital3": {"public_key": "<<PEM-formatted RSA public key>>"}
+}

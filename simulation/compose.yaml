@@ -1,0 +1,13 @@
+# Layer over hospital_adapter/compose.yaml; use a separate project per hospital.
+services:
+  frontend:
+    build:
+      context: ..
+      dockerfile: simulation/Dockerfile
+    ports:
+      - "127.0.0.1:${SIMULATION_PORT:?Set SIMULATION_PORT}:80"
+    volumes:
+      - ${PPRL_ADAPTER_SECRETS_DIR:?Set PPRL_ADAPTER_SECRETS_DIR}/adapter-token:/run/simulation-auth/adapter-token:ro
+      - ${SIMULATION_HTPASSWD_FILE:?Set SIMULATION_HTPASSWD_FILE}:/run/simulation-auth/users.htpasswd:ro
+    depends_on: [adapter]
+    restart: unless-stopped

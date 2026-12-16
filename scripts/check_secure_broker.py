@@ -1,4 +1,4 @@
-"""Read-only live checks for the original matching broker behind its TLS proxy."""
+"""Read-only live checks for the matching broker behind its TLS proxy."""
 import json
 import ssl
 from pathlib import Path
@@ -27,7 +27,7 @@ with httpx.Client(verify=context(), trust_env=False) as client:
     assert client.get("https://localhost:9443/api/v1/submissions/test").status_code == 404
     response = client.get("https://localhost:8443/api/v1/submissions/test", headers={"X-Client-Verify": "SUCCESS", "X-Proxy-Role": "hospital", "Authorization": f"Bearer {services['1']}"})
     assert response.status_code == 400
-print("PASS: original React dashboard, administrator login, endpoint isolation and missing-certificate rejection")
+print("PASS: dashboard, administrator login, endpoint isolation and missing-certificate rejection")
 for site in ("1", "2", "3"):
     with httpx.Client(verify=context(site), trust_env=False) as client:
         url = "https://localhost:8443/api/v1/submissions/00000000-0000-0000-0000-000000000000"

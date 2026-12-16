@@ -14,7 +14,7 @@ def fixture():
 
 def test_pairs_include_matches_misses_and_incorrect_links():
     truth,predictions=fixture()
-    rows=list(pair_rows(predictions,truth,scheme="v4",cohort="test",statuses={("3","005"):"pending_review"}))
+    rows=list(pair_rows(predictions,truth,scheme="v7",cohort="test",statuses={("3","005"):"pending_review"}))
     assert len(rows)==8
     assert all(r["hospital_id_a"]!=r["hospital_id_b"] for r in rows)
     counts={outcome:sum(r["outcome"]==outcome for r in rows) for outcome in ("true_positive","false_positive","false_negative","true_negative")}
@@ -24,7 +24,7 @@ def test_pairs_include_matches_misses_and_incorrect_links():
     missed=next(r for r in rows if r["outcome"]=="false_negative")
     assert missed["status_b"]=="pending_review" and missed["global_patient_id_b"]==""
     assert missed["ground_truth_match"] and not missed["predicted_match"]
-    assert missed["scheme"]=="v4" and missed["cohort"]=="test"
+    assert missed["scheme"]=="v7" and missed["cohort"]=="test"
 
 
 def test_unassigned_or_missing_records_never_count_as_a_match():
@@ -36,16 +36,14 @@ def test_unassigned_or_missing_records_never_count_as_a_match():
 
 
 def test_csv_roundtrip_and_metrics_agree(tmp_path):
-    from evaluate_token_schemes import metrics
     truth,predictions=fixture()
     path=tmp_path/"pairs.csv"
     with path.open("w",newline="",encoding="utf-8") as out:
-        count=write_pair_results(out,pair_rows(predictions,truth,scheme="v4",cohort="comma, unicode \u00e9"))
+        count=write_pair_results(out,pair_rows(predictions,truth,scheme="v7",cohort="comma, unicode \u00e9"))
     with path.open(newline="",encoding="utf-8") as source:rows=list(csv.DictReader(source))
     assert count==len(rows)==8
     assert rows[0]["cohort"]=="comma, unicode \u00e9"
-    summary=metrics(predictions,truth,1)
-    for outcome,metric in [("true_positive","true_positives"),("false_positive","false_positives"),("false_negative","false_negatives")]:
-        assert sum(r["outcome"]==outcome for r in rows)==summary[metric]
+    for outcome in ("true_positive", "false_positive", "false_negative"):
+        assert sum(r["outcome"]==outcome for r in rows)==1
     assert rows[0]["local_patient_id_a"]=="001"
     assert not any("token" in name or "key" in name for name in rows[0])

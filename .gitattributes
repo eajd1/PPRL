@@ -1,0 +1,2 @@
+backend/hospital-db-init.sh text eol=lf
+simulation/prepare-proxy.sh text eol=lf

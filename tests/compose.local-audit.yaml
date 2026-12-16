@@ -1,0 +1,29 @@
+# Isolated overrides for compose.local-hospitals.yaml; synthetic data only.
+services:
+  backend:
+    env_file: !override []
+    environment:
+      PPRL_TOKEN_KEY: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      PPRL_TOKEN_VERSION: v7
+      PPRL_KEY_ID: pprl-linkage-2026-01
+      PPRL_POLL_INTERVAL_SECONDS: '1'
+      PPRL_BROKER_CREDENTIALS: '{"${LOCAL_HOSPITAL_ID}":"hospital-${LOCAL_HOSPITAL_ID}-test"}'
+      HOSPITAL_DATABASE_URL: postgresql+psycopg://hospital_app:synthetic-hospital@hospital-postgres:5432/hospital_data
+    volumes: !override
+      - adapter-runtime:/app/runtime
+      - ${PPRL_CERT_DIR}/hospital${LOCAL_HOSPITAL_ID}:/run/hospital-tls/hospital${LOCAL_HOSPITAL_ID}:ro
+      - ${SIMULATION_TOKEN_FILE}:/run/simulation-auth/adapter-token:ro
+  hospital-postgres:
+    env_file: !override []
+    environment:
+      POSTGRES_USER: hospital_admin
+      POSTGRES_PASSWORD: synthetic-hospital-admin
+      POSTGRES_DB: hospital_data
+      HOSPITAL_DB_USER: hospital_app
+      HOSPITAL_DB_PASSWORD: synthetic-hospital
+volumes:
+  adapter-runtime:
+networks:
+  broker-access:
+    external: true
+    name: pprl-default-e2e_default

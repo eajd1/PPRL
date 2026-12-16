@@ -1,14 +1,13 @@
 import hmac
-import json
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from pathlib import Path
+from datetime import datetime, timezone
 from urllib.parse import unquote
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from .config import credential_hash
-from .models import Hospital
+from .models import Hospital, HospitalCertificate
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -21,18 +20,25 @@ def digest(auth):
 
 def hospital_identity(request: Request, auth: HTTPAuthorizationCredentials = Depends(bearer)):
     certificate_site = None
-    allowlist_path = request.app.state.settings.certificate_allowlist
-    if allowlist_path:
+    registry = getattr(request.app.state.settings, "certificate_registry", False)
+    if registry:
         if request.headers.get("x-proxy-role") != "hospital" or request.headers.get("x-client-verify") != "SUCCESS":
             raise HTTPException(403, "Verified hospital certificate required")
         try:
             certificate = x509.load_pem_x509_certificate(unquote(request.headers.get("x-client-cert", "")).encode())
-            identities = json.loads(Path(allowlist_path).read_text(encoding="utf-8"))
-            certificate_site = identities.get(certificate.fingerprint(hashes.SHA256()).hex())
-        except (ValueError, OSError):
+            fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
+            with request.app.state.sessions() as db:
+                now = datetime.now(timezone.utc)
+                record = db.scalar(select(HospitalCertificate).where(
+                    HospitalCertificate.fingerprint == fingerprint,
+                    HospitalCertificate.status == "active",
+                    HospitalCertificate.issued_at <= now,
+                    HospitalCertificate.expires_at > now))
+                certificate_site = record.hospital_id if record else None
+        except ValueError:
             raise HTTPException(403, "Invalid client certificate") from None
         if not certificate_site:
-            raise HTTPException(403, "Hospital certificate is not allowlisted")
+            raise HTTPException(403, "Hospital certificate is not registered or active")
         certificate_site = certificate_site.removeprefix("hospital")
     value = digest(auth)
     with request.app.state.sessions() as db:
@@ -45,7 +51,7 @@ def hospital_identity(request: Request, auth: HTTPAuthorizationCredentials = Dep
 
 
 def administrator(request: Request, auth: HTTPAuthorizationCredentials = Depends(bearer)):
-    if request.app.state.settings.certificate_allowlist and request.headers.get("x-proxy-role") != "operator":
+    if getattr(request.app.state.settings, "certificate_registry", False) and request.headers.get("x-proxy-role") != "operator":
         raise HTTPException(403, "Use the operator HTTPS endpoint")
     if not hmac.compare_digest(digest(auth), request.app.state.settings.admin_hash):
         raise HTTPException(401, "Invalid administrator credential")

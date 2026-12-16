@@ -5,7 +5,6 @@ Never distribute certs/ca/ca.key or copy hospital .env files to the broker.
 """
 import argparse
 import ipaddress
-import json
 from pathlib import Path
 import re
 import shutil
@@ -44,7 +43,6 @@ def generate(destination: Path, hosts: list[str]):
     run("req", "-config", config, "-x509", "-new", "-key", ca / "ca.key", "-sha256", "-days", "365",
         "-subj", "/CN=PPRL LAN Demo CA", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
         "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", ca / "ca.crt")
-    allowlist = {}
     for identity in ["broker", "hospital1", "hospital2", "hospital3"]:
         bundle = destination / identity
         bundle.mkdir()
@@ -59,8 +57,6 @@ def generate(destination: Path, hosts: list[str]):
             "-out", bundle / f"{stem}.crt")
         shutil.copyfile(ca / "ca.crt", bundle / "ca.crt")
         if identity != "broker":
-            fingerprint = run("x509", "-in", bundle / "client.crt", "-noout", "-fingerprint", "-sha256")
-            allowlist[fingerprint.split("=", 1)[1].replace(":", "").lower()] = identity
             key(bundle / "encryption.key")
             run("pkey", "-in", bundle / "encryption.key", "-pubout", "-out", bundle / "encryption.pub")
         (bundle / "request.csr").unlink()
@@ -70,8 +66,7 @@ def generate(destination: Path, hosts: list[str]):
         peers.mkdir()
         for peer in ("hospital1", "hospital2", "hospital3"):
             shutil.copyfile(destination / peer / "encryption.pub", peers / f"{peer}.pub")
-    (destination / "broker" / "allowlist.json").write_text(json.dumps(allowlist, indent=2), encoding="utf-8")
-    print(f"Generated credentials in {destination}. Certificates expire after 90 days. Dashboard credential: .env.admin.")
+    print(f"Generated certificate bundles in {destination}. Leaf certificates expire after 90 days.")
 
 
 

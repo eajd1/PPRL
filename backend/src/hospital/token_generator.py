@@ -185,7 +185,7 @@ def load_key(key_file: Path | None) -> bytes:
 
     if key_file is None and os.environ.get(KEY_ENV_VAR):
         return parse_key(os.environ[KEY_ENV_VAR], f"${KEY_ENV_VAR}")
-    path = key_file or DEFAULT_KEY_FILE
+    path = key_file or Path(os.environ.get("PPRL_TOKEN_KEY_FILE") or DEFAULT_KEY_FILE)
     if not path.is_file():
         raise TokenisationError(
             f"No key found at {path}. Create one once with --generate-key."

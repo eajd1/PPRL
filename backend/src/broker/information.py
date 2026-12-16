@@ -7,7 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
 from .auth import hospital_identity
+from . import response_contracts as contract
 from .models import HospitalRecord, InformationRecipient, InformationRequest, Membership
+from ..envelope_schema import SignedEnvelope
 
 
 class InformationSearch(BaseModel):
@@ -21,6 +23,15 @@ class InformationEnvelope(BaseModel):
     encrypted_key: str = Field(min_length=1, max_length=1024)
     nonce: str = Field(min_length=1, max_length=64)
     ciphertext: str = Field(min_length=1, max_length=200000)
+
+
+class CreatedRequest(BaseModel):
+    id: uuid.UUID
+    recipient_count: int
+
+
+class ExchangeStatus(BaseModel):
+    status: str
 
 
 def register_routes(app, sessions, pending_notes, pending_lock):
@@ -42,7 +53,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
             raise HTTPException(404, "Request not found")
         return recipient
 
-    @app.post("/api/v1/information-requests/links")
+    @app.post("/api/v1/information-requests/links", responses={200: {"model": contract.Links}})
     def links(body: InformationSearch, site: str = Depends(hospital_identity)):
         with sessions() as db:
             record = db.scalar(select(HospitalRecord).where(HospitalRecord.site_id == site,
@@ -57,7 +68,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                     "awaiting_linkage" if membership is None else "linked" if hospitals else "no_linked_hospitals",
                     "linked_hospitals": hospitals, "latest_request": outgoing_view(db, latest) if latest else None}
 
-    @app.post("/api/v1/information-requests", status_code=201)
+    @app.post("/api/v1/information-requests", status_code=201, response_model=CreatedRequest)
     def create(body: InformationSearch, site: str = Depends(hospital_identity)):
         with sessions.begin() as db:
             patient = db.scalar(select(Membership.patient_id).join(HospitalRecord, Membership.record_id == HospitalRecord.id)
@@ -74,7 +85,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
             # Separate requests for the same patient remain separate history entries.
             return {"id": request.id, "recipient_count": len(matches)}
 
-    @app.get("/api/v1/information-requests")
+    @app.get("/api/v1/information-requests", responses={200: {"model": contract.InformationListing}})
     def listing(incoming_offset: int = Query(0, ge=0), outgoing_offset: int = Query(0, ge=0),
                 limit: int = Query(10, ge=1, le=50), incoming_history: bool = Query(False),
                 site: str = Depends(hospital_identity)):
@@ -116,7 +127,8 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                     "incoming_total": incoming_total, "outgoing_total": outgoing_total,
                     "incoming_offset": incoming_offset, "outgoing_offset": outgoing_offset, "limit": limit}
 
-    @app.get("/api/v1/information-requests/{request_id}")
+    @app.get("/api/v1/information-requests/{request_id}",
+             responses={200: {"model": contract.IncomingDetail | contract.OutgoingDetail}})
     def detail(request_id: uuid.UUID, site: str = Depends(hospital_identity)):
         with sessions() as db:
             req = db.get(InformationRequest, request_id)
@@ -131,10 +143,15 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                     "created_at": req.created_at, "direction": "incoming",
                     "status": "sending" if sending else recipient_view(recipient)["status"]}
 
-    @app.post("/api/v1/information-requests/{request_id}/response")
-    def response(request_id: uuid.UUID, body: InformationEnvelope, site: str = Depends(hospital_identity)):
+    @app.post("/api/v1/information-requests/{request_id}/response", response_model=ExchangeStatus)
+    def response(request_id: uuid.UUID, body: InformationEnvelope | SignedEnvelope, site: str = Depends(hospital_identity)):
         with sessions.begin() as db:
             recipient = recipient_row(db, request_id, site, True)
+            if isinstance(body, SignedEnvelope):
+                request = db.get(InformationRequest, request_id)
+                if request is None or (body.request_id, body.sender_site, body.recipient_site) != (
+                        str(request_id), site, request.requester_site):
+                    raise HTTPException(403, "Envelope identity does not match the request")
             if recipient.declined_at:
                 raise HTTPException(409, "Request was declined")
             if recipient.responded_at:
@@ -146,7 +163,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                 pending_notes[key] = envelope
             return {"status": "pending"}
 
-    @app.post("/api/v1/information-requests/{request_id}/decline")
+    @app.post("/api/v1/information-requests/{request_id}/decline", response_model=ExchangeStatus)
     def decline(request_id: uuid.UUID, site: str = Depends(hospital_identity)):
         with sessions.begin() as db:
             recipient = recipient_row(db, request_id, site, True)
@@ -156,7 +173,7 @@ def register_routes(app, sessions, pending_notes, pending_lock):
                 recipient.declined_at = recipient.declined_at or datetime.now(timezone.utc)
             return {"status": "declined"}
 
-    @app.post("/api/v1/information-requests/{request_id}/ack/{responding_site}")
+    @app.post("/api/v1/information-requests/{request_id}/ack/{responding_site}", response_model=ExchangeStatus)
     def acknowledge(request_id: uuid.UUID, responding_site: str, site: str = Depends(hospital_identity)):
         with sessions.begin() as db:
             req = db.get(InformationRequest, request_id)

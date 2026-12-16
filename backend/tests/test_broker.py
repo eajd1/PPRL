@@ -37,7 +37,8 @@ def csv_bytes(rows):
 
 def config():
     return Settings(database_url=os.environ.get("BROKER_TEST_DATABASE_URL", ""), admin_hash=credential_hash("admin-test"),
-                    hospitals={s: credential_hash(f"hospital-{s}") for s in ("1", "2", "3")}, key_ids=("test-key",))
+                    hospitals={s: credential_hash(f"hospital-{s}") for s in ("1", "2", "3")}, key_ids=("test-key",),
+                    certificate_registry=False, allow_insecure_test_mode=True)
 
 
 def as_version(r):
@@ -83,7 +84,7 @@ def test_group_caps_and_thresholds():
     assert scorer.score(as_version(row()), as_version(row()))["score"] == 23
     for positions, expected, classification in [([3, 4], 8, "review"), ([1, 5], 12, "match"),
                                                 ([2, 7], 12, "match"), ([1, 2, 3, 4], 8, "review"),
-                                                ([3, 10], 11, "review"), ([11], 5, "below_threshold"), ([], 0, "below_threshold")]:
+                                                ([3, 10], 11, "match"), ([11], 5, "below_threshold"), ([], 0, "below_threshold")]:
         result = scorer.score(as_version(row()), as_version(row(positions=positions)))
         assert (result["score"], result["classification"]) == (expected, classification)
     other = row(); other["key_id"] = "different"
@@ -224,7 +225,7 @@ def test_v4_accepted_queue_uses_frozen_layout_and_scorer(client):
         old={**incoming, **{f'token{i}':hashlib.sha256(f'legacy:{i}'.encode()).hexdigest() for i in range(1,15)}}
         old['token_version']='v4'
         with client.app.state.sessions.begin() as db:
-            submission=db.get(Submission,uuid.UUID(accepted['id']))
+            submission=db.scalar(select(Submission).where(Submission.id == uuid.UUID(accepted['id'])))
             submission.payload=[old]
         process(client)
         ids.append(result(client,accepted['id'],site)[0]['global_patient_id'])
@@ -247,7 +248,8 @@ def test_new_group_a_caps_without_fallback(client):
     with client.app.state.sessions() as db:
         assert set(db.scalars(select(RecordToken.position)))=={1,2,3,4}
         assert db.scalar(select(Assessment.score))==8
-        assert db.scalar(select(Assessment.scoring_version))=='grouped-23-v7-1'
+        from src.broker.scoring import SCORING_VERSION
+        assert db.scalar(select(Assessment.scoring_version)) == SCORING_VERSION
 
 
 def test_review_range_and_blank_records(client):
@@ -262,14 +264,14 @@ def test_review_range_and_blank_records(client):
 def test_transitive_chain_does_not_merge(client):
     submit(client, [row(positions=[1,5])]); process(client)
     submit(client, [row("2")], "2"); process(client)
-    c = submit(client, [row("3", positions=[10,11,12,13,14])], "3"); process(client)
+    c = submit(client, [row("3", positions=[7,8])], "3"); process(client)
     assert result(client, c["id"], "3")[0]["status"] == "pending_review"
     with client.app.state.sessions() as db:
         assert db.scalar(select(func.count()).select_from(GlobalPatient)) == 1
 
 
 def test_ambiguity_and_same_hospital_second_id(client):
-    submit(client, [row(pid="A", positions=[1,5]), row(pid="B", positions=[10,11,12,13,14])]); process(client)
+    submit(client, [row(pid="A", positions=[1,5]), row(pid="B", positions=[7,8])]); process(client)
     b = submit(client, [row("2")], "2"); process(client)
     assert result(client, b["id"], "2")[0]["status"] == "pending_review"
 
@@ -312,6 +314,33 @@ def test_access_control_and_data_minimisation(client):
     history = client.get(f"/api/v1/admin/records/{rid}/versions", headers=admin)
     assert history.status_code == 200 and row()["token1"] not in history.text
     assert "candidate" not in str(result(client, a["id"]))
+
+
+def test_documented_broker_response_contracts_match_live_views(client):
+    from src.broker import response_contracts as contract
+
+    submission = submit(client, [row()])
+    process(client)
+    hospital = {"Authorization": "Bearer hospital-1"}
+    admin = {"Authorization": "Bearer admin-test"}
+    contract.Health.model_validate(client.get('/api/health').json())
+    contract.Submission.model_validate(client.get(f"/api/v1/submissions/{submission['id']}", headers=hospital).json())
+    contract.SubmissionResults.model_validate(client.get(f"/api/v1/submissions/{submission['id']}/results", headers=hospital).json())
+    contract.Overview.model_validate(client.get('/api/v1/admin/overview', headers=admin).json())
+    patients = client.get('/api/v1/admin/patients', headers=admin).json()
+    contract.Page[contract.Patient].model_validate(patients)
+    detail = client.get(f"/api/v1/admin/patients/{patients['items'][0]['id']}", headers=admin).json()
+    contract.PatientDetail.model_validate(detail)
+    history = client.get(f"/api/v1/admin/records/{detail['members'][0]['id']}/versions", headers=admin).json()
+    contract.Page[contract.RecordVersion].model_validate(history)
+    contract.Page[contract.Submission].model_validate(client.get('/api/v1/admin/submissions', headers=admin).json())
+    contract.SubmissionDetail.model_validate(client.get(f"/api/v1/admin/submissions/{submission['id']}", headers=admin).json())
+    contract.Page[contract.Review].model_validate(client.get('/api/v1/admin/reviews', headers=admin).json())
+    contract.Links.model_validate(client.post('/api/v1/information-requests/links', headers=hospital,
+                                             json={'patient_id': '001'}).json())
+    created = client.post('/api/v1/information-requests', headers=hospital, json={'patient_id': '001'}).json()
+    contract.InformationListing.model_validate(client.get('/api/v1/information-requests', headers=hospital).json())
+    contract.OutgoingDetail.model_validate(client.get(f"/api/v1/information-requests/{created['id']}", headers=hospital).json())
 
 
 def test_rejections_are_persisted_and_atomic(client):

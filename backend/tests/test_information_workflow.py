@@ -25,7 +25,8 @@ def exchange(monkeypatch):
     sessions = sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(api, 'connect', lambda settings: (engine, sessions))
     settings = Settings(database_url='postgresql+psycopg://test/test', admin_hash=credential_hash('admin'),
-                        hospitals={s: credential_hash('hospital-' + s) for s in ['1', '2', '3']})
+                        hospitals={s: credential_hash('hospital-' + s) for s in ['1', '2', '3']},
+                        certificate_registry=False, allow_insecure_test_mode=True)
     with TestClient(api.create_app(settings, start_worker=False)) as client:
         with sessions.begin() as db:
             now = datetime.now(timezone.utc)
@@ -83,7 +84,10 @@ def test_encrypted_delivery_and_ack_are_scoped(exchange):
     assert exchange.post(base + '/decline', headers=headers('2')).status_code == 409
     assert exchange.get(base, headers=headers('2')).json()['status'] == 'sending'
     assert exchange.get('/api/v1/information-requests', headers=headers('3')).json()['deliveries'] == []
-    delivered = exchange.get('/api/v1/information-requests', headers=headers('1')).json()['deliveries']
+    listing = exchange.get('/api/v1/information-requests', headers=headers('1')).json()
+    from src.broker.response_contracts import InformationListing
+    InformationListing.model_validate(listing)
+    delivered = listing['deliveries']
     assert len(delivered) == 1 and delivered[0]['ciphertext'] == 'c'
     assert exchange.post(base + '/ack/2', headers=headers('3')).status_code == 404
     assert exchange.post(base + '/ack/2', headers=headers('1')).status_code == 200

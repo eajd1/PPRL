@@ -1,0 +1,29 @@
+services:
+  adapter:
+    build:
+      context: ..
+      dockerfile: hospital_adapter/Dockerfile
+    env_file:
+      - ${PPRL_ADAPTER_ENV_FILE:?Set PPRL_ADAPTER_ENV_FILE to the hospital configuration}
+    environment:
+      PPRL_RUNTIME_DIR: /app/runtime
+      PPRL_TLS_DIR: /run/hospital-tls
+      PPRL_ADAPTER_TOKEN_FILE: ${PPRL_ADAPTER_TOKEN_FILE-/run/pprl-secrets/adapter-token}
+      PPRL_ADAPTER_CREDENTIALS_FILE: ${PPRL_ADAPTER_CREDENTIALS_FILE:-}
+      PPRL_TOKEN_KEY_FILE: /run/pprl-secrets/linkage-key
+      PPRL_E2EE_PRIVATE_KEY_FILE: /run/pprl-secrets/e2ee-private.pem
+      PPRL_E2EE_PUBLIC_KEYS_FILE: /run/pprl-secrets/e2ee-public-keys.json
+      PPRL_E2EE_CA_CERT_FILE: /run/pprl-secrets/application-ca.crt
+      PPRL_E2EE_CRL_FILE: /run/pprl-secrets/application.crl
+      PPRL_E2EE_SIGNING_CERT_FILE: /run/pprl-secrets/signing.crt
+      PPRL_E2EE_SIGNING_KEY_FILE: /run/pprl-secrets/signing.key
+      PPRL_E2EE_ENCRYPTION_KEYRING_FILE: /run/pprl-secrets/encryption-keyring.json
+    ports:
+      - "127.0.0.1:${PPRL_ADAPTER_PORT:-8000}:8000"
+    volumes:
+      - adapter-runtime:/app/runtime
+      - ${PPRL_ADAPTER_SECRETS_DIR:?Set PPRL_ADAPTER_SECRETS_DIR}:/run/pprl-secrets:ro
+      - ${PPRL_ADAPTER_TLS_DIR:?Set PPRL_ADAPTER_TLS_DIR}:/run/hospital-tls:ro
+    restart: unless-stopped
+volumes:
+  adapter-runtime:

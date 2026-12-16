@@ -1,0 +1,26 @@
+# Layer over registry and adapter integration configurations with synthetic keys.
+services:
+  adapter1:
+    environment:
+      PPRL_E2EE_MODE: secured
+      PPRL_E2EE_CA_CERT_FILE: /run/hospital-tls/hospital1/application-ca.crt
+      PPRL_E2EE_CRL_FILE: /run/hospital-tls/hospital1/application.crl
+      PPRL_E2EE_SIGNING_CERT_FILE: /run/hospital-tls/hospital1/application-signing.crt
+      PPRL_E2EE_SIGNING_KEY_FILE: /run/hospital-tls/hospital1/signing.key
+      PPRL_E2EE_ENCRYPTION_KEYRING_FILE: /run/hospital-tls/hospital1/keyring.json
+  adapter2:
+    environment:
+      PPRL_E2EE_MODE: secured
+      PPRL_E2EE_CA_CERT_FILE: /run/hospital-tls/hospital2/application-ca.crt
+      PPRL_E2EE_CRL_FILE: /run/hospital-tls/hospital2/application.crl
+      PPRL_E2EE_SIGNING_CERT_FILE: /run/hospital-tls/hospital2/application-signing.crt
+      PPRL_E2EE_SIGNING_KEY_FILE: /run/hospital-tls/hospital2/signing.key
+      PPRL_E2EE_ENCRYPTION_KEYRING_FILE: /run/hospital-tls/hospital2/keyring.json
+  adapter3:
+    environment:
+      PPRL_E2EE_MODE: secured
+      PPRL_E2EE_CA_CERT_FILE: /run/hospital-tls/hospital3/application-ca.crt
+      PPRL_E2EE_CRL_FILE: /run/hospital-tls/hospital3/application.crl
+      PPRL_E2EE_SIGNING_CERT_FILE: /run/hospital-tls/hospital3/application-signing.crt
+      PPRL_E2EE_SIGNING_KEY_FILE: /run/hospital-tls/hospital3/signing.key
+      PPRL_E2EE_ENCRYPTION_KEYRING_FILE: /run/hospital-tls/hospital3/keyring.json

@@ -198,8 +198,10 @@ def decisions(review):
 
 
 def test_api_review_resume_retry_and_download_guards(hospital_app):
+    from src.hospital import response_contracts as contract
     with TestClient(hospital_app.app) as client:
         job_id, job = upload(client)
+        contract.Job.model_validate(job)
         base = f'/api/jobs/{job_id}/files/001'
         assert job['status'] == 'awaiting_review'
         assert job['failed_files'] == 0 and job['awaiting_review_files'] == 1
@@ -208,6 +210,7 @@ def test_api_review_resume_retry_and_download_guards(hospital_app):
         assert client.get(base+'/download/tokens').status_code == 409
         assert client.post(base+'/broker-submission').status_code == 409
         review = client.get(base+'/consolidation-conflicts').json()
+        contract.ConflictReview.model_validate(review)
         assert review['total'] == 1 and review['patients'][0]['local_patient_id'] == '038'
         body = decisions(review)
         bad = {**body, 'revision': 'stale'}
@@ -217,9 +220,11 @@ def test_api_review_resume_retry_and_download_guards(hospital_app):
         assert client.post(base+'/consolidation-resolutions',json=bad).status_code == 422
         assert client.post(base+'/consolidation-resolutions',json=body).status_code == 202
         finished = client.get(f'/api/jobs/{job_id}').json()
+        contract.Job.model_validate(finished)
         assert finished['status'] == 'success'
         assert finished['files'][0]['resolved_conflict_fields'] == 2
         download = client.get(base+'/download/tokens')
+        contract.Preview.model_validate(client.get(base+'/preview').json())
         assert download.status_code == 200
         assert len(list(csv.DictReader(io.StringIO(download.text)))) == 1
         assert client.post(base+'/consolidation-resolutions',json=body).status_code == 202

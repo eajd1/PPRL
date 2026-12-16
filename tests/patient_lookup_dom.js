@@ -65,7 +65,7 @@ const context = vm.createContext({
       return response({id: 'request-id'});
     }
     if (url === '/api/information-requests/sent-request') return response({created_at: '2026-12-08T01:00:00Z', recipients: [
-      {site_id: '2', status: 'received', response: {prepared_at: '2026-12-08T02:00:00Z', details: {first_name: 'Snapshot name'},
+      {site_id: '2', status: 'received', sender_authentication: 'signed_verified', response: {prepared_at: '2026-12-08T02:00:00Z', details: {first_name: 'Snapshot name'},
         visits: [{diagnosis_code: 'D1'}], note: '<script>plain text</script>'}}]});
     if (url.includes('/preview?')) return response({details: {first_name: 'Private name'}, revision: 'a'.repeat(64),
       visits: [{id: 'visit-1', fields: {diagnosis_code: 'D1'}}], visit_total: 1, offset: 0});
@@ -165,9 +165,10 @@ const brokerPosts = () => requests.filter(r => r.url === '/api/information-reque
   await elements.informationOutgoing.querySelectorAll('button')[0].fire('click');
   assert.equal(elements.informationReviewSend.hidden, true);
   assert.ok(elements.informationReviewContent.querySelectorAll('dd').some(e => e.textContent === 'Snapshot name'));
+  assert.ok(elements.informationReviewContent.querySelectorAll('p').some(e => /Sender signature verified/.test(e.textContent)));
   assert.equal(elements.informationReviewContent.querySelectorAll('script').length, 0);
-  for (const [id, expected] of [['no-links', /No linked records/], ['not-submitted', /not been submitted/],
-      ['pending', /pending or under review/], ['broker-offline', /Could not check broker links/]]) {
+  for (const [id, expected] of [['no-links', /No linked records/], ['not-submitted', /linkage has not been requested/],
+      ['pending', /pending or under review/], ['broker-offline', /Could not check links/]]) {
     elements.informationPatient.value = id; await elements.informationSearch.fire('submit');
     assert.equal(elements.localPatientResult.hidden, false);
     assert.match(elements.localPatientLinkageStatus.textContent, expected);
@@ -186,6 +187,7 @@ const brokerPosts = () => requests.filter(r => r.url === '/api/information-reque
   await run('refreshInformation()');
   await elements.informationReceived.querySelectorAll('button')[0].fire('click');
   assert.ok(elements.informationReviewContent.querySelectorAll('dd').some(node => node.textContent === 'Received snapshot'));
+  assert.ok(elements.informationReviewContent.querySelectorAll('p').some(node => /Sender signature not verified/.test(node.textContent)));
   // A mismatched optional review dialog must not prevent the basic search binding.
   const partialElements = Object.fromEntries(Object.keys(elements).map(id => [id, new Element()]));
   const partialContext = vm.createContext({...context, document: {

@@ -129,7 +129,7 @@ function renderJob(job) {
       actions.append(preview, link(file.downloads.tokens, 'Download CSV ↓'), link(file.downloads.token_report, 'Token report ↓'), link(file.downloads.cleaning_report, 'Cleaning report ↓')); card.append(actions);
       addBrokerControls(card, file, job.job_id);
     } else if (file.status === 'awaiting_review') {
-      card.append(el('p', 'result-warning', `${file.conflict_patients} patient records have ${file.conflict_fields} conflicting fields. Review the details before generating tokens. No tokens from this file are available for broker submission yet.`));
+      card.append(el('p', 'result-warning', `${file.conflict_patients} patient records have ${file.conflict_fields} conflicting fields. Review the details before requesting linkage.`));
       if (file.review_error) card.append(el('p', 'error-text', file.review_error));
       const actions = el('div', 'result-actions');
       const review = el('button', 'button primary', 'Review patient details'); review.type = 'button';
@@ -405,10 +405,10 @@ function addBrokerControls(card, file, jobId) {
   const base = `/api/jobs/${jobId}/files/${file.file_id}`;
   const section = el('div', 'broker-section');
   const controls = el('div', 'result-actions');
-  const status = el('p', 'result-details', `Broker: ${file.broker_delivery?.status || 'not sent'}`);
+  const status = el('p', 'result-details', `Linkage: ${file.broker_delivery?.status || 'not sent'}`);
   const error = el('p', 'error-text');
-  const send = el('button', 'button primary', file.broker_delivery?.status === 'failed' ? 'Retry broker submission' : 'Send to broker');
-  const refresh = el('button', 'button secondary', 'View / refresh broker results');
+  const send = el('button', 'button primary', file.broker_delivery?.status === 'failed' ? 'Retry linkage request' : 'Request linkage');
+  const refresh = el('button', 'button secondary', 'View / refresh linkage results');
   send.type = refresh.type = 'button';
   send.disabled = file.broker_delivery?.status === 'processed';
   const output = el('div', 'table-scroll');
@@ -419,9 +419,9 @@ function addBrokerControls(card, file, jobId) {
   paging.append(previous, next); paging.hidden = true;
   let offset = 0, timer;
   function displayDelivery(delivery) {
-    status.textContent = `Broker: ${delivery.status.replaceAll('_', ' ')}`;
+    status.textContent = `Linkage: ${delivery.status.replaceAll('_', ' ')}`;
     error.textContent = delivery.error || '';
-    send.textContent = delivery.status === 'failed' || delivery.status === 'sending' ? 'Retry broker submission' : 'Send to broker';
+    send.textContent = delivery.status === 'failed' || delivery.status === 'sending' ? 'Retry linkage request' : 'Request linkage';
     send.disabled = delivery.status === 'processed';
   }
   async function load() {
@@ -449,11 +449,11 @@ function addBrokerControls(card, file, jobId) {
   }
   send.addEventListener('click', async () => {
     clearTimeout(timer);
-    send.disabled = true; error.textContent = ''; status.textContent = 'Broker: sending...';
+    send.disabled = true; error.textContent = ''; status.textContent = 'Linkage: sending...';
     try {
       const response = await fetch(`${base}/broker-submission`, { method: 'POST', signal: AbortSignal.timeout(40000) });
       const data = await response.json();
-      if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Broker submission failed.');
+      if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Linkage request failed.');
       displayDelivery(data);
       if (data.status !== 'failed') await load();
     } catch (e) { displayDelivery({ status: 'failed', error: e.message }); }
@@ -466,7 +466,7 @@ function addBrokerControls(card, file, jobId) {
 }
 
 
-// Hospitals poll the durable broker queue using their configured hospital identity.
+// The browser talks only to the local adapter, which polls for updates.
 async function informationPost(url, body) {
   const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), signal: AbortSignal.timeout(15000)});
   const data = await response.json().catch(() => ({}));
@@ -576,13 +576,13 @@ async function loadPatientLinkage(patient, quiet = false) {
     const data = await informationPost('/api/information-requests/links', {patient_id: patient.local_patient_id});
     if (localPatient !== patient || request !== localLinkRequest) return;
     const messages = {
-      not_submitted: 'Patient found locally, but it has not been submitted to the broker.',
-      awaiting_linkage: 'Patient found locally. Broker linkage is pending or under review.',
+      not_submitted: 'Patient found locally, but linkage has not been requested.',
+      awaiting_linkage: 'Patient found locally. Linkage is pending or under review.',
       no_linked_hospitals: 'Patient found. No linked records at other hospitals.'
     };
     $('localPatientLinkageStatus').textContent = data.status === 'linked'
       ? `Linked with ${data.linked_hospitals.map(site => 'Hospital ' + site).join(', ')}.`
-      : messages[data.status] || 'Broker linkage status is unavailable.';
+      : messages[data.status] || 'Linkage status is unavailable.';
     $('localPatientRequest').disabled = data.status !== 'linked';
     const requests = $('localPatientLinkageRequests'); requests.replaceChildren();
     if (data.latest_request) {
@@ -600,7 +600,7 @@ async function loadPatientLinkage(patient, quiet = false) {
     }
   } catch (error) {
     if (localPatient !== patient || request !== localLinkRequest) return;
-    $('localPatientLinkageStatus').textContent = `Patient found locally. Could not check broker links: ${error.message}`;
+    $('localPatientLinkageStatus').textContent = `Patient found locally. Could not check links: ${error.message}`;
     $('localPatientRequest').disabled = false;
   }
 }
@@ -837,6 +837,12 @@ function renderSavedResponse(content, response) {
   }
   if (response.note) content.append(el('p', 'response-note-text', response.note));
 }
+function showSenderAuthentication(content, status) {
+  const message = status === 'signed_verified'
+    ? 'Sender signature verified when this response was received.'
+    : 'Sender signature not verified; this may be a legacy response.';
+  content.append(el('p', 'result-details', message));
+}
 async function openArchivedResponse(item) {
   beginInformationDialog('Saved patient response', {mode: 'view', source: 'archive', item});
   $('informationReviewSend').hidden = true; $('informationReviewCancel').textContent = 'Close';
@@ -847,6 +853,7 @@ async function openArchivedResponse(item) {
     const content = $('informationReviewContent');
     content.append(el('h3', '', `${data.direction === 'sent' ? 'To' : 'From'} Hospital ${data.peer_site} · Your patient ${data.local_patient_id}`));
     content.append(el('p', 'result-details', `Request ${data.request_id} · ${data.status}`));
+    if (data.direction === 'received') showSenderAuthentication(content, data.sender_authentication);
     renderSavedResponse(content, data.payload);
   } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }
 }
@@ -877,7 +884,10 @@ async function loadSentResponse(review) {
     if (!data.recipients.length) content.append(el('p', '', 'No linked records at other hospitals.'));
     for (const recipient of data.recipients) {
       content.append(el('h3', '', `Hospital ${recipient.site_id} · ${recipient.status}`));
-      if (recipient.response) renderSavedResponse(content, recipient.response);
+      if (recipient.response) {
+        showSenderAuthentication(content, recipient.sender_authentication);
+        renderSavedResponse(content, recipient.response);
+      }
       else content.append(el('p', 'result-details', recipient.delivery_error || (recipient.status === 'declined' ? 'This hospital declined the request.' : 'Waiting for this hospital’s response.')));
     }
   } catch (error) { if (review === responseReview) $('informationReviewError').textContent = error.message; }

@@ -1,0 +1,42 @@
+# Isolated synthetic overrides for the primary compose.yaml; never use real data.
+services:
+  backend:
+    env_file: !override []
+    environment:
+      HOSPITAL_ID: '1'
+      PPRL_TOKEN_KEY: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      PPRL_TOKEN_VERSION: v7
+      PPRL_E2EE_MODE: secured
+      PPRL_KEY_ID: pprl-linkage-2026-01
+      PPRL_BROKER_CREDENTIALS: '{"1":"hospital-1-test"}'
+      HOSPITAL_DATABASE_URL: postgresql+psycopg://hospital_app:synthetic-hospital@hospital-postgres:5432/hospital_data
+    volumes: !override
+      - adapter-runtime:/app/runtime
+      - ${PPRL_CERT_DIR}/hospital1:/run/hospital-tls/hospital1:ro
+      - ${SIMULATION_TOKEN_FILE}:/run/simulation-auth/adapter-token:ro
+  hospital-postgres:
+    env_file: !override []
+    environment:
+      POSTGRES_USER: hospital_admin
+      POSTGRES_PASSWORD: synthetic-hospital-admin
+      POSTGRES_DB: hospital_data
+      HOSPITAL_DB_USER: hospital_app
+      HOSPITAL_DB_PASSWORD: synthetic-hospital
+  postgres:
+    env_file: !override []
+    environment:
+      POSTGRES_USER: pprl
+      POSTGRES_PASSWORD: synthetic-broker
+      POSTGRES_DB: pprl_test
+  broker:
+    env_file: !override []
+    environment:
+      BROKER_DATABASE_URL: postgresql+psycopg://pprl:synthetic-broker@postgres:5432/pprl_test
+      BROKER_ADMIN_TOKEN_HASH: f639c5a42c5646e54f3e3f62567e041c62a36abff765c921e581979096f6b52e
+      BROKER_KEY_IDS: pprl-linkage-2026-01
+  frontend:
+    ports: !override ['127.0.0.1:28680:80']
+  broker-proxy:
+    ports: !override ['127.0.0.1:28643:8443', '127.0.0.1:29643:9443']
+volumes:
+  adapter-runtime:

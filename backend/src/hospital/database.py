@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import threading
 import uuid
 from contextlib import contextmanager
@@ -112,6 +113,51 @@ class InformationResponse(Base):
     selection_digest = Column(String(64))
     payload = Column(JSON, nullable=False)
     __table_args__ = (UniqueConstraint("hospital_id", "direction", "request_id", "peer_site"),)
+
+
+class ReceivedMessage(Base):
+    """Persistent replay record; stored in the same transaction as the response."""
+    __tablename__ = "received_messages"
+    message_id = Column(String(32), primary_key=True)
+    envelope_digest = Column(String(64), nullable=False)
+    hospital_id = Column(String(120), nullable=False)
+    sender_site = Column(String(120), nullable=False)
+    request_id = Column(String(36), nullable=False)
+    response_id = Column(ForeignKey("information_responses.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+
+
+class SignedResponseEvidence(Base):
+    """Encrypted signed envelope and public certificate retained for local audit."""
+    __tablename__ = "signed_response_evidence"
+    message_id = Column(ForeignKey("received_messages.message_id"), primary_key=True)
+    envelope = Column(JSON, nullable=False)
+    signing_certificate_pem = Column(Text, nullable=False)
+
+
+class OutgoingRequestBinding(Base):
+    __tablename__ = "outgoing_request_bindings"
+    request_id = Column(String(36), primary_key=True)
+    hospital_id = Column(String(120), nullable=False)
+    local_patient_id = Column(String(200), nullable=False)
+    recipients = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+
+
+class CertificateCheckpoint(Base):
+    __tablename__ = "certificate_checkpoints"
+    hospital_id = Column(String(120), primary_key=True)
+    purpose = Column(String(20), primary_key=True)
+    fingerprint = Column(String(64), nullable=False)
+    issued_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class CRLCheckpoint(Base):
+    __tablename__ = "crl_checkpoints"
+    issuer_fingerprint = Column(String(64), primary_key=True)
+    number = Column(Integer, nullable=False)
+    last_update = Column(DateTime(timezone=True), nullable=False)
+    digest = Column(String(64), nullable=False)
 
 
 def read_rows(path):
@@ -299,6 +345,110 @@ class HospitalStore:
             db.flush()
             return record.id
 
+    def save_outgoing_request_binding(self, site, request_id, patient_id, recipients):
+        site, request_id = str(site), str(request_id)
+        if self.hospital_id and site != self.hospital_id:
+            raise ValueError("This database belongs to a different hospital")
+        if str(uuid.UUID(request_id)) != request_id or not isinstance(recipients, list) or any(
+                not isinstance(peer, str) or not re.fullmatch(r"[0-9]+", peer) or peer == site for peer in recipients):
+            raise ValueError("Invalid request binding")
+        recipients = sorted(set(recipients))
+        with self.transaction() as db:
+            record = db.get(OutgoingRequestBinding, request_id)
+            if record is None:
+                db.add(OutgoingRequestBinding(request_id=request_id, hospital_id=site,
+                                             local_patient_id=str(patient_id), recipients=recipients))
+            elif (record.hospital_id, record.local_patient_id, record.recipients) != (site, str(patient_id), recipients):
+                raise ValueError("Conflicting request binding")
+
+    def outgoing_request_binding(self, site, request_id, sender):
+        with self.transaction() as db:
+            record = db.get(OutgoingRequestBinding, str(request_id))
+            if record is None or record.hospital_id != str(site) or str(sender) not in record.recipients:
+                raise ValueError("Response is not associated with an expected local request")
+            return record.local_patient_id
+
+    def checkpoint_certificate(self, site, purpose, fingerprint, issued_at):
+        if not re.fullmatch(r"[0-9]+", str(site)) or purpose != "encryption" or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            raise ValueError("Invalid certificate checkpoint")
+        with self.transaction() as db:
+            entry = db.get(CertificateCheckpoint, (str(site), purpose))
+            if entry is None:
+                db.add(CertificateCheckpoint(hospital_id=str(site), purpose=purpose, fingerprint=fingerprint, issued_at=issued_at))
+            elif utc(entry.issued_at) > utc(issued_at) or (utc(entry.issued_at) == utc(issued_at) and entry.fingerprint != fingerprint):
+                raise ValueError("Certificate rollback or ambiguous rotation")
+            elif utc(entry.issued_at) < utc(issued_at):
+                entry.issued_at, entry.fingerprint = issued_at, fingerprint
+
+    def checkpoint_crl(self, issuer_fingerprint, number, last_update, digest):
+        if (not re.fullmatch(r"[0-9a-f]{64}", issuer_fingerprint) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not 0 <= number <= 2147483647):
+            raise ValueError("Invalid CRL checkpoint")
+        with self.transaction() as db:
+            entry = db.get(CRLCheckpoint, issuer_fingerprint)
+            if entry is None:
+                db.add(CRLCheckpoint(issuer_fingerprint=issuer_fingerprint, number=number, last_update=last_update, digest=digest))
+            elif number < entry.number or utc(last_update) < utc(entry.last_update) or (
+                    number == entry.number and (utc(last_update) != utc(entry.last_update) or digest != entry.digest)):
+                raise ValueError("CRL rollback or inconsistent CRL number")
+            elif number > entry.number:
+                entry.number, entry.last_update, entry.digest = number, last_update, digest
+
+    def save_verified_response(self, *, site, sender, request_id, patient_id, message_id, envelope_digest, payload,
+                               envelope=None, signing_certificate_pem=None):
+        """Atomically persist a verified response, replay marker and supplied evidence.
+
+        Caller must first authenticate the envelope, bind it to a locally
+        expected request, and decrypt it. This method does not verify signatures.
+        The evidence consists only of the encrypted envelope and public signing
+        certificate; plaintext remains in the local response payload.
+        """
+        site, sender, request_id = str(site), str(sender), str(request_id)
+        if (envelope is None) != (signing_certificate_pem is None):
+            raise ValueError("Signed evidence must include both envelope and certificate")
+        if self.hospital_id and site != self.hospital_id:
+            raise ValueError("This database belongs to a different hospital")
+        if (not re.fullmatch(r"[0-9a-f]{32}", message_id) or not re.fullmatch(r"[0-9a-f]{64}", envelope_digest)
+                or not re.fullmatch(r"[0-9]+", sender) or str(uuid.UUID(request_id)) != request_id):
+            raise ValueError("Invalid verified message metadata")
+        with self.transaction() as db:
+            binding = db.get(OutgoingRequestBinding, request_id)
+            if (binding is None or binding.hospital_id != site or sender not in binding.recipients
+                    or binding.local_patient_id != str(patient_id)):
+                raise ValueError("Response is not associated with an expected local request")
+            seen = db.get(ReceivedMessage, message_id)
+            if seen is not None:
+                if (seen.envelope_digest, seen.hospital_id, seen.sender_site, seen.request_id) != (
+                        envelope_digest, site, sender, request_id):
+                    raise ValueError("Conflicting message identifier")
+                response = db.get(InformationResponse, seen.response_id)
+                if response is None or response.local_patient_id != str(patient_id) or response.payload != payload:
+                    raise ValueError("Conflicting saved response")
+                evidence = db.get(SignedResponseEvidence, message_id)
+                if evidence is not None and envelope is not None and (
+                        evidence.envelope != envelope or evidence.signing_certificate_pem != signing_certificate_pem):
+                    raise ValueError("Conflicting signed response evidence")
+                if evidence is None and envelope is not None:
+                    db.add(SignedResponseEvidence(message_id=message_id, envelope=envelope,
+                                                  signing_certificate_pem=signing_certificate_pem))
+                return {"response_id": response.id, "duplicate": True}
+            previous = db.scalar(select(InformationResponse).where(InformationResponse.hospital_id == site,
+                InformationResponse.direction == "received", InformationResponse.request_id == request_id,
+                InformationResponse.peer_site == sender))
+            if previous is not None:
+                raise ValueError("A different response already exists for this request and sender")
+            response = InformationResponse(hospital_id=site, direction="received", request_id=request_id,
+                peer_site=sender, local_patient_id=str(patient_id), payload=payload, status="received")
+            db.add(response)
+            db.flush()
+            db.add(ReceivedMessage(message_id=message_id, envelope_digest=envelope_digest,
+                hospital_id=site, sender_site=sender, request_id=request_id, response_id=response.id))
+            db.flush()
+            if envelope is not None:
+                db.add(SignedResponseEvidence(message_id=message_id, envelope=envelope,
+                                              signing_certificate_pem=signing_certificate_pem))
+            return {"response_id": response.id, "duplicate": False}
+
     def information_response_status(self, site, request_id, status):
         if self.hospital_id and str(site) != self.hospital_id:
             raise ValueError("This database belongs to a different hospital")
@@ -321,12 +471,16 @@ class HospitalStore:
             query = query.options(defer(InformationResponse.payload))
         with self.transaction() as db:
             total = db.scalar(select(func.count()).select_from(query.subquery()))
-            records = db.scalars(query.order_by(InformationResponse.recorded_at.desc(), InformationResponse.id)
-                                 .offset(offset).limit(limit))
+            records = list(db.scalars(query.order_by(InformationResponse.recorded_at.desc(), InformationResponse.id)
+                                      .offset(offset).limit(limit)))
+            verified = set(db.scalars(select(ReceivedMessage.response_id).where(
+                ReceivedMessage.response_id.in_([row.id for row in records])))) if direction == "received" else set()
             return {"total": total, "offset": offset, "limit": limit, "items": [
                 {"id": row.id, "request_id": row.request_id, "peer_site": row.peer_site,
                  "local_patient_id": row.local_patient_id, "recorded_at": row.recorded_at,
                  "status": row.status, "direction": row.direction,
+                 **({"sender_authentication": "signed_verified" if row.id in verified else "unverified_or_legacy"}
+                    if direction == "received" else {}),
                  **({"payload": row.payload, "selection_digest": row.selection_digest} if record_id or request_id else {})}
                 for row in records]}
 

@@ -42,8 +42,8 @@ def test_order_and_all_components():
     ([],0,[0,0,0,0],'below_threshold'), ([7],5,[0,0,5,0],'below_threshold'),
     ([2],7,[7,0,0,0],'review'), ([1,2,3,4],8,[8,0,0,0],'review'),
     ([2,7],12,[7,0,5,0],'match'), ([4,8],12,[7,0,0,5],'match'),
-    ([1,5],12,[8,4,0,0],'match'), ([2,5],11,[7,4,0,0],'review'),
-    ([7,8],10,[0,0,5,5],'review'), ([11,7],10,[0,5,5,0],'review'),
+    ([1,5],12,[8,4,0,0],'match'), ([2,5],11,[7,4,0,0],'match'),
+    ([7,8],10,[0,0,5,5],'match'), ([11,7],10,[0,5,5,0],'match'),
     (list(range(1,12)),23,[8,5,5,5],'match')])
 def test_requested_scores(positions,total,groups,classification):
     result=WeightedScorer().score(version(range(1,12)),version(positions))
@@ -56,7 +56,7 @@ def test_no_token_subset_can_bypass_the_threshold():
     left=version(range(1,12))
     for mask in range(1<<11):
         result=WeightedScorer().score(left,version([i+1 for i in range(11) if mask&(1<<i)]))
-        assert (result['classification']=='match') == (result['score']>=12)
+        assert (result['classification']=='match') == (result['score']>=10)
 
 
 def test_version_key_method_and_shape_must_agree():

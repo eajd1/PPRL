@@ -2,40 +2,56 @@ services:
   backend:
     build:
       context: .
-      dockerfile: backend/Dockerfile
+      dockerfile: hospital_adapter/Dockerfile
     env_file:
       - .env
       - .env.hospital-db
+      - .env.local-hospital${HOSPITAL_ID:-1}
     depends_on:
       hospital-postgres:
         condition: service_healthy
     networks:
       default:
-        aliases: [hospital-backend]
+        aliases: [hospital-backend, adapter]
+      hospital-interface:
+        aliases: [adapter]
       hospital-private: {}
     environment:
-      HOSPITAL_ID: ${HOSPITAL_ID:?Set numeric hospital ID}
+      HOSPITAL_ID: ${HOSPITAL_ID:-1}
       PPRL_RUNTIME_DIR: /app/runtime
       PPRL_BROKER_URL: https://broker-proxy:8443
       PPRL_TLS_DIR: /run/hospital-tls
+      PPRL_ADAPTER_TOKEN_FILE: /run/simulation-auth/adapter-token
+      PPRL_ADAPTER_CREDENTIALS_FILE: ""
+      PPRL_E2EE_MODE: secured
+      PPRL_E2EE_CA_CERT_FILE: /run/hospital-tls/hospital${HOSPITAL_ID:-1}/application-ca.crt
+      PPRL_E2EE_CRL_FILE: /run/hospital-tls/hospital${HOSPITAL_ID:-1}/application.crl
+      PPRL_E2EE_SIGNING_CERT_FILE: /run/hospital-tls/hospital${HOSPITAL_ID:-1}/application-signing.crt
+      PPRL_E2EE_SIGNING_KEY_FILE: /run/hospital-tls/hospital${HOSPITAL_ID:-1}/signing.key
+      PPRL_E2EE_ENCRYPTION_KEYRING_FILE: /run/hospital-tls/hospital${HOSPITAL_ID:-1}/keyring.json
     volumes:
       - ./backend/runtime:/app/runtime
-      - ${PPRL_CERT_DIR:-./certs/unified}/hospital${HOSPITAL_ID:?Set numeric hospital ID}:/run/hospital-tls/hospital${HOSPITAL_ID:?Set numeric hospital ID}:ro
+      - ${PPRL_CERT_DIR:-./certs/unified}/hospital${HOSPITAL_ID:-1}:/run/hospital-tls/hospital${HOSPITAL_ID:-1}:ro
+      - ${SIMULATION_TOKEN_FILE:-./secrets/simulation/adapter-token}:/run/simulation-auth/adapter-token:ro
     expose:
       - "8000"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import pathlib,urllib.request; token=pathlib.Path('/run/simulation-auth/adapter-token').read_text().strip(); req=urllib.request.Request('http://127.0.0.1:8000/api/health',headers={'Authorization':'Bearer '+token}); urllib.request.urlopen(req,timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 15s
   frontend:
+    networks: [hospital-interface]
     build:
       context: .
-      dockerfile: frontend/Dockerfile
+      dockerfile: simulation/Dockerfile
     ports:
       - "127.0.0.1:${HOSPITAL_PORT:-8082}:80"
+    volumes:
+      - ${SIMULATION_TOKEN_FILE:-./secrets/simulation/adapter-token}:/run/simulation-auth/adapter-token:ro
+      - ${SIMULATION_HTPASSWD_FILE:-./secrets/simulation/users.htpasswd}:/run/simulation-auth/users.htpasswd:ro
     depends_on:
       backend:
         condition: service_healthy
@@ -75,9 +91,8 @@ services:
     env_file:
       - .env.broker
     environment:
-      BROKER_CERTIFICATE_ALLOWLIST: /run/tls/allowlist.json
+      BROKER_CERTIFICATE_REGISTRY: "true"
     volumes:
-      - ${PPRL_CERT_DIR:-./certs/unified}/broker/allowlist.json:/run/tls/allowlist.json:ro
       - broker-socket:/run/pprl
     depends_on:
       postgres:
@@ -109,6 +124,7 @@ volumes:
   pprl-broker-db:
   broker-socket:
 networks:
+  hospital-interface: {}
   hospital-private:
     internal: true
   broker-private:

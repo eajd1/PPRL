@@ -1,0 +1,10 @@
+{
+  "<sha256-der-certificate-fingerprint>": {
+    "certificate": "/run/pprl-secrets/encryption-current.crt",
+    "private_key": "/run/pprl-secrets/encryption-current.key"
+  },
+  "<older-certificate-fingerprint>": {
+    "certificate": "/run/pprl-secrets/encryption-previous.crt",
+    "private_key": "/run/pprl-secrets/encryption-previous.key"
+  }
+}

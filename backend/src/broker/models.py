@@ -18,6 +18,48 @@ class Hospital(Base):
     id = Column(String(120), primary_key=True)
     credential_hash = Column(String(64), nullable=False, unique=True)
     enabled = Column(Boolean, nullable=False, default=True)
+    name = Column(String(200))
+    registered_at = Column(DateTime(timezone=True))
+    approved_at = Column(DateTime(timezone=True))
+
+
+class HospitalCertificate(Base):
+    __tablename__ = "hospital_certificates"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    hospital_id = Column(ForeignKey("hospitals.id"), nullable=False, index=True)
+    fingerprint = Column(String(64), nullable=False, unique=True)
+    serial_number = Column(String(80), nullable=False)
+    issued_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    status = Column(String(20), nullable=False, default="active")
+
+
+class ApplicationCertificate(Base):
+    __tablename__ = "application_certificates"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    hospital_id = Column(ForeignKey("hospitals.id"), nullable=False, index=True)
+    purpose = Column(String(20), nullable=False)
+    certificate_pem = Column(Text, nullable=False)
+    fingerprint = Column(String(64), nullable=False, unique=True)
+    serial_number = Column(String(80), nullable=False)
+    issuer = Column(Text, nullable=False)
+    issued_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    status = Column(String(20), nullable=False, default="active")
+    is_current = Column(Boolean, nullable=False, default=True)
+    registered_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    approved_at = Column(DateTime(timezone=True), nullable=False, default=now)
+
+
+class RegistryAuditEvent(Base):
+    __tablename__ = "registry_audit_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    hospital_id = Column(ForeignKey("hospitals.id"), nullable=False, index=True)
+    certificate_id = Column(ForeignKey("hospital_certificates.id"))
+    application_certificate_id = Column(ForeignKey("application_certificates.id"))
+    event = Column(String(40), nullable=False)
+    actor = Column(String(40), nullable=False, default="administrator")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
 
 
 class Submission(Base):

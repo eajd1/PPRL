@@ -1,0 +1,14 @@
+# Synthetic test of a consistent non-default certificate profile arc.
+services:
+  broker:
+    environment:
+      PPRL_APPLICATION_OID_BASE: ${PPRL_APPLICATION_OID_BASE:?Set a synthetic test OID arc}
+  adapter1:
+    environment:
+      PPRL_APPLICATION_OID_BASE: ${PPRL_APPLICATION_OID_BASE:?Set a synthetic test OID arc}
+  adapter2:
+    environment:
+      PPRL_APPLICATION_OID_BASE: ${PPRL_APPLICATION_OID_BASE:?Set a synthetic test OID arc}
+  adapter3:
+    environment:
+      PPRL_APPLICATION_OID_BASE: ${PPRL_APPLICATION_OID_BASE:?Set a synthetic test OID arc}

@@ -1,5 +1,6 @@
 """Durable local receipt, history and acknowledgement of encrypted responses."""
 import json
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -25,14 +26,29 @@ def receive(data, site, runtime, store, broker_request, save):
         phase = 'decrypt'
         try:
             with delivery_lock(target):
-                envelope = {key: delivery[key] for key in ('algorithm', 'encrypted_key', 'nonce', 'ciphertext')}
-                plain = information_crypto.decrypt_note(envelope, rid, sender, site)
+                secured = os.environ.get("PPRL_E2EE_MODE", "legacy") == "secured"
+                if secured:
+                    from ..envelope_schema import SignedEnvelope
+                    from . import secure_information
+                    envelope = {key: delivery[key] for key in SignedEnvelope.model_fields}
+                    plain, patient_id, digest, message_id, signing_pem = secure_information.decrypt_response(envelope, rid, sender, site, store)
+                    if str(delivery['patient_id']) != patient_id:
+                        raise ValueError("Response patient identity mismatch")
+                else:
+                    envelope = {key: delivery[key] for key in ('algorithm', 'encrypted_key', 'nonce', 'ciphertext')}
+                    plain = information_crypto.decrypt_note(envelope, rid, sender, site)
+                    patient_id = delivery['patient_id']
                 content = information_response.decode_response(plain, rid, sender, site)
-                saved = {'request_id': rid, 'site_id': sender, 'patient_id': delivery['patient_id'], **content}
+                saved = {'request_id': rid, 'site_id': sender, 'patient_id': patient_id, **content}
                 phase = 'save'
                 if target.exists() and json.loads(target.read_text(encoding='utf-8')) != saved:
                     raise ValueError('Conflicting saved response')
-                if store:
+                if secured:
+                    store.save_verified_response(site=site, sender=sender, request_id=rid, patient_id=patient_id,
+                        message_id=message_id, envelope_digest=digest, envelope=envelope,
+                        signing_certificate_pem=signing_pem,
+                        payload=content.get('payload', {'note': content.get('note', '')}))
+                elif store:
                     store.save_information_response(site, 'received', rid, sender, delivery['patient_id'],
                         content.get('payload', {'note': content.get('note', '')}), 'received')
                 if not target.exists():

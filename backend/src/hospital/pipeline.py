@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -26,10 +27,14 @@ def validate_configuration() -> bytes:
 
 def prepare_file(source: Path, data_dir: Path, *, overwrite: bool = False) -> dict:
     """Preserve cleaned visits and prepare local conflict information."""
-    return cleaning.process_hospital(
+    summary = cleaning.process_hospital(
         source, data_dir / "cleaned", data_dir / "linkage_patients",
         data_dir / "cleaning_reports", overwrite,
     )
+    expected_site = os.environ.get("PPRL_ENFORCE_HOSPITAL_ID")
+    if expected_site and summary["hospital_id"] != expected_site:
+        raise ValueError("Input hospital identity does not match this adapter")
+    return summary
 
 
 def finalize_file(summary: dict, data_dir: Path, *, key: bytes | None = None,

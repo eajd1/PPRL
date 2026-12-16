@@ -4,3 +4,5 @@ services:
     profiles: [hospital]
   frontend:
     profiles: [hospital]
+  hospital-postgres:
+    profiles: [hospital]

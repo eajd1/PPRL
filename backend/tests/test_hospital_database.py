@@ -183,6 +183,44 @@ def test_api_upload_and_health_with_hospital_database(hospital_app):
         assert client.get("/api/patients/038").status_code == 404
 
 
+def test_individual_json_record_reuses_csv_pipeline(hospital_app, monkeypatch):
+    monkeypatch.setenv("HOSPITAL_ID", "2")
+    monkeypatch.setenv("PPRL_ENFORCE_HOSPITAL_ID", "2")
+    data = rows()[0]
+    record = {key: data[key] for key in cleaning.LINKAGE_COLUMNS}
+    record.update(local_patient_id=data["local_patient_id"], hospital_id="2",
+                  clinical_fields={key: data[key] for key in ("visit_date", "admission_date", "discharge_date",
+                                                               "diagnosis_code", "treatment", "note")})
+    with TestClient(hospital_app.app) as client:
+        csv_job, _ = upload(client)
+        response = client.post("/api/patients", json=record)
+        assert response.status_code == 202, response.text
+        json_job = response.json()["job_id"]
+        status = client.get(f"/api/jobs/{json_job}").json()
+        assert status["status"] == "success", status
+        assert "Clinical note" not in response.text and "test@example.com" not in response.text
+        def tokens(job_id):
+            text = client.get(f"/api/jobs/{job_id}/files/001/download/tokens").text
+            return next(csv.DictReader(io.StringIO(text)))
+        assert tokens(csv_job) == tokens(json_job)
+        patient = hospital_app.app.state.hospital_store.get_patient("2", "038")
+        assert patient["visits"][0]["treatment"] == "Treatment A"
+        updated = client.post("/api/patients", json={**record, "first_name": "Ray"})
+        assert updated.status_code == 202
+        assert hospital_app.app.state.hospital_store.get_patient("2", "038")["details"]["first_name"] == "ray"
+
+
+def test_individual_json_record_validates_identity_and_fields(hospital_app, monkeypatch):
+    monkeypatch.setenv("HOSPITAL_ID", "2")
+    monkeypatch.setenv("PPRL_ENFORCE_HOSPITAL_ID", "2")
+    with TestClient(hospital_app.app) as client:
+        assert client.post("/api/patients", json={"local_patient_id": " ", "hospital_id": "2"}).status_code == 422
+        assert client.post("/api/patients", json={"local_patient_id": "x", "hospital_id": "3"}).status_code == 403
+        assert client.post("/api/patients", json={"local_patient_id": "x", "clinical_fields": {"patient_id": "other"}}).status_code == 422
+        assert client.post("/api/patients", json={"local_patient_id": 123}).status_code == 422
+        assert client.post("/api/patients", json={"local_patient_id": "x", "unexpected": "y"}).status_code == 422
+
+
 def test_review_retry_does_not_duplicate_database_rows(hospital_app, monkeypatch):
     with TestClient(hospital_app.app) as client:
         jid, job = upload(client, conflict=True)
@@ -248,6 +286,8 @@ def test_local_lookup_returns_saved_details_without_broker(hospital_app, monkeyp
         response = client.post("/api/patients/lookup", json={"patient_id": "038"})
         assert response.status_code == 200
         result = response.json()
+        from src.hospital.response_contracts import LocalPatient
+        LocalPatient.model_validate(result)
         assert result["hospital_id"] == "2"
         assert result["details"]["first_name"] == "ram"
         assert result["details"]["phone"] == "+61477855754"
@@ -324,6 +364,9 @@ def test_compose_keeps_broker_off_hospital_database_network():
     assert "hospital-private" in services["backend"]["networks"]
     assert "hospital-private" not in services["broker"]["networks"]
     assert "hospital-private" not in services["postgres"]["networks"]
+    assert services["frontend"]["networks"] == ["hospital-interface"]
+    assert "hospital-interface" in services["backend"]["networks"]
+    assert "hospital-interface" not in services["broker-proxy"].get("networks", [])
     assert not services["hospital-postgres"].get("ports")
     assert ".env.hospital-db" not in services["broker"]["env_file"]
     assert "pprl-hospital-db:/var/lib/postgresql/data" in services["hospital-postgres"]["volumes"]
@@ -337,6 +380,8 @@ def test_request_preview_is_bound_to_recipient_and_db(hospital_app, monkeypatch)
         request = {'id': rid, 'direction': 'incoming', 'status': 'waiting', 'patient_id': '038', 'requester_site': '1'}
         monkeypatch.setattr(hospital_app.broker_client, 'information_request', lambda *a, **k: request)
         result = client.get(f'/api/information-requests/{rid}/preview').json()
+        from src.hospital.response_contracts import InformationPreview
+        InformationPreview.model_validate(result)
         assert result['details']['first_name'] == 'ram'
         assert result['visits'][0]['fields']['diagnosis_code'] == 'D1'
         assert not {'first_name', 'email', 'phone', 'fake_medicare_id'} & set(result['visits'][0]['fields'])

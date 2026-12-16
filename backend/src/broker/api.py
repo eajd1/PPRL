@@ -3,6 +3,8 @@ import hashlib
 import re
 import threading
 import uuid
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
@@ -16,12 +18,14 @@ from sqlalchemy.dialects.postgresql import insert
 
 from .auth import administrator, hospital_identity
 from .config import Settings
-from .models import (Assessment, AuditEvent, GlobalPatient, Hospital, HospitalRecord,
+from .models import (ApplicationCertificate, Assessment, AuditEvent, GlobalPatient, Hospital, HospitalCertificate, HospitalRecord, RegistryAuditEvent,
                      Membership, RecordVersion, ReviewCase, Submission, InformationRequest, InformationRecipient)
 from .storage import connect
 from .validation import ValidationError, validate_csv
 from .worker import run_worker
 from .record_transport import TokenRecord, accept_record
+from . import response_contracts as contract
+from ..certificate_profiles import validate_profile, ENCRYPTION_EKU, SIGNING_EKU
 
 
 def submission_view(s):
@@ -54,11 +58,12 @@ def create_app(settings=None, start_worker=True):
     async def lifespan(app):
         with sessions.begin() as db:
             existing = list(db.scalars(select(Hospital)))
-            for h in existing:
-                h.enabled = h.id in settings.hospitals
-            for site, hashed in settings.hospitals.items():
-                db.execute(insert(Hospital).values(id=site, credential_hash=hashed, enabled=True)
-                           .on_conflict_do_update(index_elements=[Hospital.id], set_={"credential_hash": hashed, "enabled": True}))
+            if not settings.certificate_registry:
+                for h in existing:
+                    h.enabled = h.id in settings.hospitals
+                for site, hashed in settings.hospitals.items():
+                    db.execute(insert(Hospital).values(id=site, credential_hash=hashed, enabled=True)
+                               .on_conflict_do_update(index_elements=[Hospital.id], set_={"credential_hash": hashed, "enabled": True}))
         stop = threading.Event()
         worker = threading.Thread(target=run_worker, args=(sessions, stop), daemon=True, name="broker-matcher")
         if start_worker:
@@ -69,7 +74,8 @@ def create_app(settings=None, start_worker=True):
             worker.join(timeout=10)
         engine.dispose()
 
-    app = FastAPI(title="PPRL Broker", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="PPRL Broker", version="1.0.0", lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings, app.state.sessions = settings, sessions
     # Volatile relay only: the sending hospital retains the durable copy until ack.
     pending_notes = {}
@@ -87,7 +93,7 @@ def create_app(settings=None, start_worker=True):
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
         return response
 
-    @app.get("/api/health")
+    @app.get("/api/health", responses={200: {"model": contract.Health}})
     def health():
         try:
             with engine.connect() as db:
@@ -96,7 +102,7 @@ def create_app(settings=None, start_worker=True):
             raise HTTPException(503, "Database unavailable") from None
         return {"status": "ok"}
 
-    @app.post("/api/v1/submissions", status_code=202)
+    @app.post("/api/v1/submissions", status_code=202, responses={202: {"model": contract.Submission}})
     def submit(file: UploadFile = File(...), idempotency_key: str = Header(...), site: str = Depends(hospital_identity)):
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", idempotency_key):
             raise HTTPException(422, "Invalid idempotency identifier")
@@ -139,7 +145,7 @@ def create_app(settings=None, start_worker=True):
             return JSONResponse({"detail": response["error"], "submission": jsonable_encoder(response)}, status_code=422)
         return response
 
-    @app.post("/api/v1/submissions/records", status_code=202)
+    @app.post("/api/v1/submissions/records", status_code=202, responses={202: {"model": contract.RecordReceipt}})
     def submit_record(record: TokenRecord, idempotency_key: str = Header(...),
                       x_submission_digest: str = Header(...), x_record_index: int = Header(...),
                       x_token_index: int = Header(...), x_token_count: int = Header(...),
@@ -160,12 +166,12 @@ def create_app(settings=None, start_worker=True):
             raise HTTPException(404, "Submission not found")
         return s
 
-    @app.get("/api/v1/submissions/{sid}")
+    @app.get("/api/v1/submissions/{sid}", responses={200: {"model": contract.Submission}})
     def submission(sid: uuid.UUID, site: str = Depends(hospital_identity)):
         with sessions() as db:
             return submission_view(owned(db, sid, site))
 
-    @app.get("/api/v1/submissions/{sid}/results")
+    @app.get("/api/v1/submissions/{sid}/results", responses={200: {"model": contract.SubmissionResults}})
     def results(sid: uuid.UUID, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), site: str = Depends(hospital_identity)):
         with sessions() as db:
             s = owned(db, sid, site)
@@ -176,7 +182,228 @@ def create_app(settings=None, start_worker=True):
 
     admin = [Depends(administrator)]
 
-    @app.get("/api/v1/admin/overview", dependencies=admin)
+    class HospitalApproval(BaseModel):
+        model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+        id: str = Field(pattern=r"^[0-9]{1,120}$")
+        name: str = Field(min_length=1, max_length=200)
+        credential_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    class CertificateApproval(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        certificate_pem: str = Field(min_length=1, max_length=16384)
+
+    class ApplicationCertificateApproval(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        certificate_pem: str = Field(min_length=1, max_length=16384)
+        purpose: str = Field(pattern=r"^(encryption|signing)$")
+
+    def application_certificate_view(cert):
+        return {"id": cert.id, "hospital_id": cert.hospital_id, "purpose": cert.purpose,
+                "certificate_pem": cert.certificate_pem, "fingerprint": cert.fingerprint,
+                "key_id": cert.fingerprint, "serial_number": cert.serial_number, "issuer": cert.issuer,
+                "issued_at": cert.issued_at, "expires_at": cert.expires_at, "status": cert.status,
+                "is_current": cert.is_current, "registered_at": cert.registered_at, "approved_at": cert.approved_at}
+
+    @app.post("/api/v1/admin/hospitals/{site}/application-certificates", status_code=201, dependencies=admin,
+              responses={201: {"model": contract.ApplicationCertificate}})
+    def approve_application_certificate(site: str, body: ApplicationCertificateApproval):
+        if not re.fullmatch(r"\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\s*", body.certificate_pem):
+            raise HTTPException(422, "Expected one PEM certificate")
+        try:
+            certificate = x509.load_pem_x509_certificate(body.certificate_pem.encode())
+            public_key = validate_profile(certificate, site, body.purpose)
+        except ValueError:
+            raise HTTPException(422, "Certificate profile or identity is invalid") from None
+        fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
+        issued, expires = certificate.not_valid_before_utc, certificate.not_valid_after_utc
+        if not issued <= datetime.now(timezone.utc) < expires:
+            raise HTTPException(422, "Certificate is not currently valid")
+        with sessions.begin() as db:
+            db.execute(text("SELECT pg_advisory_xact_lock(72423035)"))
+            hospital = db.scalar(select(Hospital).where(Hospital.id == site).with_for_update())
+            if hospital is None or not hospital.enabled:
+                raise HTTPException(404, "Active hospital not found")
+            if db.scalar(select(ApplicationCertificate).where(ApplicationCertificate.fingerprint == fingerprint)):
+                raise HTTPException(409, "Certificate already registered")
+            for previous in db.scalars(select(ApplicationCertificate)):
+                previous_key = x509.load_pem_x509_certificate(previous.certificate_pem.encode()).public_key()
+                if previous_key.public_numbers() == public_key.public_numbers() and (
+                        previous.hospital_id != site or previous.purpose != body.purpose):
+                    raise HTTPException(409, "Application keys cannot be reused across purposes or hospitals")
+            for previous in db.scalars(select(ApplicationCertificate).where(ApplicationCertificate.hospital_id == site,
+                    ApplicationCertificate.purpose == body.purpose, ApplicationCertificate.is_current.is_(True))):
+                previous.is_current = False
+            cert = ApplicationCertificate(hospital_id=site, purpose=body.purpose, certificate_pem=body.certificate_pem,
+                fingerprint=fingerprint, serial_number=format(certificate.serial_number, "x"), issuer=certificate.issuer.rfc4514_string(),
+                issued_at=issued, expires_at=expires, status="active", is_current=True)
+            db.add(cert)
+            db.flush()
+            db.add(RegistryAuditEvent(hospital_id=site, application_certificate_id=cert.id, event="application_certificate_approved"))
+            return application_certificate_view(cert)
+
+    @app.get("/api/v1/admin/hospitals/{site}/application-certificates", dependencies=admin,
+             responses={200: {"model": contract.Items[contract.ApplicationCertificate]}})
+    def list_application_certificates(site: str):
+        with sessions() as db:
+            if db.get(Hospital, site) is None:
+                raise HTTPException(404, "Hospital not found")
+            records = db.scalars(select(ApplicationCertificate).where(ApplicationCertificate.hospital_id == site))
+            return {"items": [application_certificate_view(cert) for cert in records]}
+
+    @app.post("/api/v1/admin/application-certificates/{certificate_id}/revoke", dependencies=admin,
+              responses={200: {"model": contract.Status}})
+    def revoke_application_certificate(certificate_id: uuid.UUID):
+        with sessions.begin() as db:
+            cert = db.get(ApplicationCertificate, certificate_id)
+            if cert is None:
+                raise HTTPException(404, "Application certificate not found")
+            if cert.status != "revoked":
+                cert.status, cert.is_current = "revoked", False
+                db.add(RegistryAuditEvent(hospital_id=cert.hospital_id, application_certificate_id=cert.id,
+                                          event="application_certificate_revoked"))
+            return {"id": cert.id, "status": cert.status}
+
+    @app.get("/api/v1/certificates/{site}/{purpose}", responses={200: {"model": contract.ApplicationCertificate}})
+    def certificate_directory(site: str, purpose: str, key_id: str = Query("", max_length=64),
+                              requester: str = Depends(hospital_identity)):
+        if not settings.certificate_registry:
+            raise HTTPException(503, "Certificate directory requires the mTLS certificate registry")
+        if purpose not in {"encryption", "signing"} or (key_id and not re.fullmatch(r"[0-9a-f]{64}", key_id)):
+            raise HTTPException(422, "Invalid certificate purpose or key identifier")
+        with sessions() as db:
+            hospital = db.get(Hospital, site)
+            if hospital is None or not hospital.enabled:
+                raise HTTPException(404, "Active hospital not found")
+            now = datetime.now(timezone.utc)
+            query = select(ApplicationCertificate).where(ApplicationCertificate.hospital_id == site,
+                ApplicationCertificate.purpose == purpose, ApplicationCertificate.status == "active",
+                ApplicationCertificate.issued_at <= now, ApplicationCertificate.expires_at > now)
+            query = query.where(ApplicationCertificate.fingerprint == key_id) if key_id else query.where(ApplicationCertificate.is_current.is_(True))
+            cert = db.scalar(query)
+            if cert is None:
+                raise HTTPException(404, "Active application certificate not found")
+            return application_certificate_view(cert)
+
+    @app.get("/api/v1/admin/hospitals", dependencies=admin, responses={200: {"model": contract.Page[contract.Hospital]}})
+    def hospitals(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
+        with sessions() as db:
+            return page(db, select(Hospital).order_by(Hospital.id), offset, limit,
+                        lambda hospital: {"id": hospital.id, "name": hospital.name,
+                            "status": "active" if hospital.enabled else "disabled",
+                            "registered_at": hospital.registered_at, "approved_at": hospital.approved_at})
+
+    @app.post("/api/v1/admin/hospitals", status_code=201, dependencies=admin,
+              responses={201: {"model": contract.HospitalCreated}})
+    def approve_hospital(body: HospitalApproval):
+        with sessions.begin() as db:
+            if db.get(Hospital, body.id):
+                raise HTTPException(409, "Hospital already exists")
+            if db.scalar(select(Hospital).where(Hospital.credential_hash == body.credential_hash)):
+                raise HTTPException(409, "Credential is already in use")
+            timestamp = datetime.now(timezone.utc)
+            db.add(Hospital(id=body.id, name=body.name, credential_hash=body.credential_hash,
+                            enabled=True, registered_at=timestamp, approved_at=timestamp))
+            db.flush()
+            db.add(RegistryAuditEvent(hospital_id=body.id, event="hospital_approved"))
+        return {"id": body.id, "name": body.name, "status": "active"}
+
+    @app.post("/api/v1/admin/hospitals/{site}/certificates", status_code=201, dependencies=admin,
+              responses={201: {"model": contract.CertificateCreated}})
+    def approve_certificate(site: str, body: CertificateApproval):
+        try:
+            certificate = x509.load_pem_x509_certificate(body.certificate_pem.encode())
+            try:
+                usage = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+                if ENCRYPTION_EKU in usage or SIGNING_EKU in usage:
+                    raise ValueError("Application certificate cannot be registered for mTLS")
+            except x509.ExtensionNotFound:
+                pass  # Preserve existing TLS registration; Nginx enforces TLS purpose.
+        except ValueError:
+            raise HTTPException(422, "Invalid TLS client certificate or purpose") from None
+        fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
+        issued = certificate.not_valid_before_utc
+        expires = certificate.not_valid_after_utc
+        if not issued <= datetime.now(timezone.utc) < expires:
+            raise HTTPException(422, "Certificate is not currently valid")
+        with sessions.begin() as db:
+            hospital = db.get(Hospital, site)
+            if hospital is None or not hospital.enabled:
+                raise HTTPException(404, "Active hospital not found")
+            if db.scalar(select(HospitalCertificate).where(HospitalCertificate.fingerprint == fingerprint)):
+                raise HTTPException(409, "Certificate already registered")
+            cert = HospitalCertificate(hospital_id=site, fingerprint=fingerprint,
+                serial_number=format(certificate.serial_number, "x"), issued_at=issued,
+                expires_at=expires, status="active")
+            db.add(cert)
+            db.flush()
+            db.add(RegistryAuditEvent(hospital_id=site, certificate_id=cert.id, event="certificate_approved"))
+            return {"id": cert.id, "hospital_id": site, "fingerprint": fingerprint,
+                    "serial_number": cert.serial_number, "expires_at": expires, "status": cert.status}
+
+    @app.post("/api/v1/admin/certificates/{certificate_id}/revoke", dependencies=admin,
+              responses={200: {"model": contract.Status}})
+    def revoke_certificate(certificate_id: uuid.UUID):
+        with sessions.begin() as db:
+            cert = db.get(HospitalCertificate, certificate_id)
+            if cert is None:
+                raise HTTPException(404, "Certificate not found")
+            if cert.status != "revoked":
+                cert.status = "revoked"
+                db.add(RegistryAuditEvent(hospital_id=cert.hospital_id, certificate_id=cert.id,
+                                          event="certificate_revoked"))
+            return {"id": cert.id, "status": cert.status}
+
+    @app.get("/api/v1/admin/hospitals/{site}/certificates", dependencies=admin,
+             responses={200: {"model": contract.Items[contract.Certificate]}})
+    def list_certificates(site: str):
+        with sessions() as db:
+            if db.get(Hospital, site) is None:
+                raise HTTPException(404, "Hospital not found")
+            records = db.scalars(select(HospitalCertificate).where(HospitalCertificate.hospital_id == site))
+            return {"items": [{"id": c.id, "hospital_id": c.hospital_id,
+                "fingerprint": c.fingerprint, "serial_number": c.serial_number,
+                "issued_at": c.issued_at, "expires_at": c.expires_at,
+                "status": c.status} for c in records]}
+
+    @app.post("/api/v1/admin/hospitals/{site}/disable", dependencies=admin,
+              responses={200: {"model": contract.HospitalStatus}})
+    def disable_hospital(site: str):
+        with sessions.begin() as db:
+            hospital = db.get(Hospital, site)
+            if hospital is None:
+                raise HTTPException(404, "Hospital not found")
+            if hospital.enabled:
+                hospital.enabled = False
+                db.add(RegistryAuditEvent(hospital_id=site, event="hospital_disabled"))
+            return {"id": hospital.id, "status": "disabled"}
+
+    @app.post("/api/v1/admin/hospitals/{site}/enable", dependencies=admin,
+              responses={200: {"model": contract.HospitalStatus}})
+    def enable_hospital(site: str):
+        with sessions.begin() as db:
+            hospital = db.get(Hospital, site)
+            if hospital is None:
+                raise HTTPException(404, "Hospital not found")
+            if not hospital.enabled:
+                hospital.enabled = True
+                hospital.approved_at = datetime.now(timezone.utc)
+                db.add(RegistryAuditEvent(hospital_id=site, event="hospital_enabled"))
+            return {"id": hospital.id, "status": "active"}
+
+    @app.get("/api/v1/admin/registry-audit", dependencies=admin,
+             responses={200: {"model": contract.Page[contract.RegistryEvent]}})
+    def registry_audit(site: str = Query("", max_length=120), offset: int = Query(0, ge=0),
+                       limit: int = Query(50, ge=1, le=100)):
+        query = select(RegistryAuditEvent)
+        if site:
+            query = query.where(RegistryAuditEvent.hospital_id == site)
+        with sessions() as db:
+            return page(db, query.order_by(RegistryAuditEvent.created_at.desc(), RegistryAuditEvent.id),
+                        offset, limit, lambda event: {"id": event.id, "hospital_id": event.hospital_id,
+                            "certificate_id": event.certificate_id, "application_certificate_id": event.application_certificate_id, "event": event.event,
+                            "actor": event.actor, "created_at": event.created_at})
+
+    @app.get("/api/v1/admin/overview", dependencies=admin, responses={200: {"model": contract.Overview}})
     def overview():
         with sessions() as db:
             counts = {name: db.scalar(select(func.count()).select_from(model)) for name, model in
@@ -189,7 +416,7 @@ def create_app(settings=None, start_worker=True):
         return {"id": p.id, "first_received_at": p.first_received_at, "latest_received_at": p.latest_received_at,
                 "hospital_count": db.scalar(select(func.count()).select_from(Membership).where(Membership.patient_id == p.id))}
 
-    @app.get("/api/v1/admin/patients", dependencies=admin)
+    @app.get("/api/v1/admin/patients", dependencies=admin, responses={200: {"model": contract.Page[contract.Patient]}})
     def patients(q: str = Query("", max_length=200), offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
         query = select(GlobalPatient)
         if q:
@@ -199,7 +426,7 @@ def create_app(settings=None, start_worker=True):
         with sessions() as db:
             return page(db, query.order_by(GlobalPatient.latest_received_at.desc(), GlobalPatient.id), offset, limit, lambda p: patient_summary(db, p))
 
-    @app.get("/api/v1/admin/patients/{pid}", dependencies=admin)
+    @app.get("/api/v1/admin/patients/{pid}", dependencies=admin, responses={200: {"model": contract.PatientDetail}})
     def patient_detail(pid: uuid.UUID):
         with sessions() as db:
             p = db.get(GlobalPatient, pid)
@@ -210,7 +437,8 @@ def create_app(settings=None, start_worker=True):
             result["members"] = [record_view(r) for r in records]
             return result
 
-    @app.get("/api/v1/admin/records/{rid}/versions", dependencies=admin)
+    @app.get("/api/v1/admin/records/{rid}/versions", dependencies=admin,
+             responses={200: {"model": contract.Page[contract.RecordVersion]}})
     def history(rid: uuid.UUID, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
         with sessions() as db:
             r = db.get(HospitalRecord, rid)
@@ -223,7 +451,7 @@ def create_app(settings=None, start_worker=True):
                         "assessments": [assessment_view(a) for a in db.scalars(select(Assessment).where(Assessment.version_id == v.id))]}
             return page(db, select(RecordVersion).where(RecordVersion.record_id == rid).order_by(RecordVersion.received_at.desc(), RecordVersion.id), offset, limit, view)
 
-    @app.get("/api/v1/admin/submissions", dependencies=admin)
+    @app.get("/api/v1/admin/submissions", dependencies=admin, responses={200: {"model": contract.Page[contract.Submission]}})
     def admin_submissions(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), status: str = Query("", max_length=30)):
         query = select(Submission)
         if status:
@@ -231,7 +459,7 @@ def create_app(settings=None, start_worker=True):
         with sessions() as db:
             return page(db, query.order_by(Submission.sequence.desc()), offset, limit, submission_view)
 
-    @app.get("/api/v1/admin/submissions/{sid}", dependencies=admin)
+    @app.get("/api/v1/admin/submissions/{sid}", dependencies=admin, responses={200: {"model": contract.SubmissionDetail}})
     def admin_submission(sid: uuid.UUID, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
         with sessions() as db:
             s = db.scalar(select(Submission).where(Submission.id == sid))
@@ -239,7 +467,7 @@ def create_app(settings=None, start_worker=True):
                 raise HTTPException(404, "Submission not found")
             return {**submission_view(s), "items": s.results[offset:offset + limit], "total": len(s.results), "offset": offset, "limit": limit}
 
-    @app.get("/api/v1/admin/reviews", dependencies=admin)
+    @app.get("/api/v1/admin/reviews", dependencies=admin, responses={200: {"model": contract.Page[contract.Review]}})
     def reviews(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
         with sessions() as db:
             def view(r):
@@ -247,7 +475,7 @@ def create_app(settings=None, start_worker=True):
                         "record": record_view(db.get(HospitalRecord, r.record_id))}
             return page(db, select(ReviewCase).where(ReviewCase.status == "open").order_by(ReviewCase.created_at.desc(), ReviewCase.id), offset, limit, view)
 
-    @app.get("/api/v1/admin/reviews/{rid}", dependencies=admin)
+    @app.get("/api/v1/admin/reviews/{rid}", dependencies=admin, responses={200: {"model": contract.ReviewDetail}})
     def review_detail(rid: uuid.UUID):
         with sessions() as db:
             r = db.get(ReviewCase, rid)

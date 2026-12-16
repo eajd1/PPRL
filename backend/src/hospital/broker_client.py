@@ -48,9 +48,12 @@ def tls_context(site):
     if not url.startswith("https://"):
         raise ValueError("Broker delivery requires HTTPS with mutual TLS")
     bundle = Path(os.environ.get("PPRL_TLS_DIR", "/run/hospital-tls")) / f"hospital{site}"
-    context = ssl.create_default_context(cafile=str(bundle / "ca.crt"))
+    ca = os.environ.get("PPRL_TLS_CA_FILE") or str(bundle / "ca.crt")
+    certificate = os.environ.get("PPRL_TLS_CERT_FILE") or str(bundle / "client.crt")
+    key = os.environ.get("PPRL_TLS_KEY_FILE") or str(bundle / "client.key")
+    context = ssl.create_default_context(cafile=ca)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
-    context.load_cert_chain(str(bundle / "client.crt"), str(bundle / "client.key"))
+    context.load_cert_chain(certificate, key)
     return context
 
 
@@ -197,3 +200,23 @@ def information_request(site, method, suffix, body=None):
         return response.json()
     except (httpx.HTTPError, ValueError, OSError):
         raise HTTPException(503, "Broker unavailable; please try again") from None
+
+
+def application_certificate(site, peer, purpose, key_id=""):
+    """Fetch untrusted public certificate data through the mTLS broker channel."""
+    if not re.fullmatch(r"[0-9]+", str(peer)) or purpose not in {"encryption", "signing"}:
+        raise ValueError("Invalid certificate lookup")
+    if key_id and not re.fullmatch(r"[0-9a-f]{64}", key_id):
+        raise ValueError("Invalid certificate identifier")
+    url, headers = configuration(site)
+    try:
+        with httpx.Client(timeout=15, trust_env=False, verify=tls_context(site)) as client:
+            response = client.get(f"{url}/api/v1/certificates/{peer}/{purpose}",
+                                  headers=headers, params={"key_id": key_id} if key_id else None)
+            response.raise_for_status()
+            body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("certificate_pem"), str):
+            raise ValueError("Invalid certificate directory response")
+        return body["certificate_pem"]
+    except (httpx.HTTPError, OSError, ValueError):
+        raise HTTPException(503, "Certificate directory unavailable or certificate not found") from None
